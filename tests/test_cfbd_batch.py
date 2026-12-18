@@ -234,3 +234,51 @@ def test_box_score_caching_avoids_repeated_network_calls(tmp_path, responses):
     manifest = json.loads((out2 / "manifest.json").read_text(encoding="utf-8"))
     box_req = next(r for r in manifest["requests"] if "box_" in r["file"])
     assert box_req.get("cached") is True
+
+
+def test_postseason_tbd_bracket_placeholder_excluded(tmp_path, responses):
+    schedule, boxes = responses
+    post_game = copy.deepcopy(schedule[0])
+    post_game.update(
+        id=801,
+        seasonType="postseason",
+        week=1,
+        completed=False,
+        homePoints=None,
+        awayPoints=None,
+        startDate="2026-12-28T20:00:00Z",
+    )
+    tbd_bracket = {
+        "id": 802,
+        "season": 2026,
+        "week": 1,
+        "seasonType": "postseason",
+        "homeId": None,
+        "awayId": None,
+        "homeTeam": "TBD",
+        "awayTeam": "TBD",
+        "homeClassification": None,
+        "awayClassification": None,
+        "homePoints": None,
+        "awayPoints": None,
+        "completed": False,
+        "neutralSite": True,
+        "startTimeTBD": True,
+        "startDate": "2027-01-19T00:30:00Z",
+    }
+    client = Mock()
+    client.get_json.return_value = [post_game, tbd_bracket]
+    out = ingest_cfbd_batch(
+        season=2026,
+        season_type="postseason",
+        week=None,
+        data_dir=tmp_path,
+        client=client,
+    )
+    client.get_json.assert_called_once_with(
+        "/games", {"year": 2026, "seasonType": "postseason", "classification": "fbs"}
+    )
+    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["counts"]["selected_games"] == 1
+    assert manifest["exclusions"] == [{"game_id": 802, "reason": "tbd_matchup"}]
+    assert pd.read_csv(out / "games.csv")["season_type"].eq("postseason").all()

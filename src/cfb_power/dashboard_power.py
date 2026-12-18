@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import os
 from pathlib import Path
 
 import pandas as pd
@@ -32,8 +34,145 @@ def _get_active_source_paths(data_dir: Path) -> tuple[Path | None, Path | None, 
     if not games_csv.is_file() or not stats_csv.is_file():
         return None, None, 0.0
 
-    mtime = max(games_csv.stat().st_mtime, stats_csv.stat().st_mtime)
-    return games_csv, stats_csv, mtime
+    mtimes = [games_csv.stat().st_mtime, stats_csv.stat().st_mtime]
+    for extra in ("team_talent.json", "returning_production.json", "advanced_metrics.json"):
+        extra_path = processed_dir / extra
+        if extra_path.is_file():
+            mtimes.append(extra_path.stat().st_mtime)
+
+    return games_csv, stats_csv, max(mtimes)
+
+
+def load_enrichment_data(
+    data_dir: Path, season: int = 2026, allow_fetch: bool = True
+) -> tuple[dict[str, float], dict[str, float], dict[str, dict[str, float]]]:
+    """Load or fetch talent, returning production, and advanced metrics.
+
+    First checks local JSON files in `data_dir / 'processed'` or active dataset.
+    If missing or empty, allow_fetch is True, and an API key is available,
+    queries CFBD, caches to disk, and returns populated dictionaries.
+    """
+    talent_scores: dict[str, float] = {}
+    returning_production: dict[str, float] = {}
+    advanced_metrics: dict[str, dict[str, float]] = {}
+
+    processed_dir = data_dir / "processed"
+    talent_path = processed_dir / "team_talent.json"
+    ret_path = processed_dir / "returning_production.json"
+    adv_path = processed_dir / "advanced_metrics.json"
+
+    # Check active dataset dir if not in processed
+    if not talent_path.is_file() or not adv_path.is_file():
+        datasets_dir = data_dir / "datasets"
+        if datasets_dir.is_dir():
+            candidates = sorted(
+                [d for d in datasets_dir.iterdir() if d.is_dir() and (d / "games.csv").is_file()],
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            if candidates:
+                cand = candidates[0]
+                if not talent_path.is_file() and (cand / "team_talent.json").is_file():
+                    talent_path = cand / "team_talent.json"
+                if not ret_path.is_file() and (cand / "returning_production.json").is_file():
+                    ret_path = cand / "returning_production.json"
+                if not adv_path.is_file() and (cand / "advanced_metrics.json").is_file():
+                    adv_path = cand / "advanced_metrics.json"
+
+    if talent_path.is_file():
+        try:
+            with open(talent_path, encoding="utf-8") as f:
+                talent_scores = json.load(f)
+        except Exception:
+            pass
+
+    if ret_path.is_file():
+        try:
+            with open(ret_path, encoding="utf-8") as f:
+                returning_production = json.load(f)
+        except Exception:
+            pass
+
+    if adv_path.is_file():
+        try:
+            with open(adv_path, encoding="utf-8") as f:
+                advanced_metrics = json.load(f)
+        except Exception:
+            pass
+
+    # If missing and allowed, fetch and cache
+    if allow_fetch and (not talent_scores or not advanced_metrics):
+        api_key = os.getenv("CFBD_API_KEY")
+        if not api_key:
+            key_file = data_dir / "cfbd_api_key.txt"
+            if key_file.is_file():
+                api_key = key_file.read_text(encoding="utf-8").strip()
+        if not api_key:
+            try:
+                from dotenv import dotenv_values
+
+                env_vals = dotenv_values()
+                api_key = env_vals.get("CFBD_API_KEY")
+            except Exception:
+                pass
+
+        if api_key:
+            try:
+                from .ingestion.cfbd_bulk_advanced import parse_season_advanced_stats
+                from .ingestion.cfbd_client import CfbdClient
+
+                client = CfbdClient(api_key=api_key)
+                if not talent_scores:
+                    t_data = client.get_talent(season)
+                    if t_data:
+                        talent_scores = {
+                            row["team"]: float(row["talent"])
+                            for row in t_data
+                            if isinstance(row, dict)
+                            and "team" in row
+                            and row.get("talent") is not None
+                        }
+                        try:
+                            processed_dir.mkdir(parents=True, exist_ok=True)
+                            (processed_dir / "team_talent.json").write_text(
+                                json.dumps(talent_scores, indent=2), encoding="utf-8"
+                            )
+                        except Exception:
+                            pass
+
+                if not returning_production:
+                    r_data = client.get_returning_production(season)
+                    if r_data:
+                        returning_production = {
+                            row["team"]: float(row["percentPPA"])
+                            for row in r_data
+                            if isinstance(row, dict)
+                            and "team" in row
+                            and row.get("percentPPA") is not None
+                        }
+                        try:
+                            processed_dir.mkdir(parents=True, exist_ok=True)
+                            (processed_dir / "returning_production.json").write_text(
+                                json.dumps(returning_production, indent=2), encoding="utf-8"
+                            )
+                        except Exception:
+                            pass
+
+                if not advanced_metrics:
+                    s_adv = client.get_season_advanced_stats(season)
+                    if s_adv:
+                        advanced_metrics = parse_season_advanced_stats(s_adv)
+                        try:
+                            processed_dir.mkdir(parents=True, exist_ok=True)
+                            (processed_dir / "advanced_metrics.json").write_text(
+                                json.dumps(advanced_metrics, indent=2), encoding="utf-8"
+                            )
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+
+    return talent_scores, returning_production, advanced_metrics
 
 
 @st.cache_resource(show_spinner=False)
@@ -51,8 +190,23 @@ def load_power_rankings_resource(
         stats = pd.read_csv(stats_csv)
         names = resolve_team_names(data_dir)
         confs = resolve_team_conferences(data_dir)
+
+        season = (
+            int(games["season"].dropna().iloc[0])
+            if "season" in games and not games["season"].dropna().empty
+            else 2026
+        )
+        talent, ret_prod, adv_metrics = load_enrichment_data(data_dir, season=season)
+
         rankings = fit_power_rankings(
-            games, stats, team_names=names, team_conferences=confs, conference_weight=0.15
+            games,
+            stats,
+            team_names=names,
+            team_conferences=confs,
+            conference_weight=0.15,
+            talent_scores=talent,
+            returning_production=ret_prod,
+            advanced_metrics=adv_metrics,
         )
         df = rankings.to_dataframe()
         return rankings, df, names
@@ -112,6 +266,23 @@ def render_power_rankings_tab(
         f"{toughest_sos['strength_of_schedule']:+.1f} SOS",
     )
 
+    # Biggest Movers of the Week if movement data exists
+    if "rank_change" in rankings_df.columns:
+        valid_moves = rankings_df[rankings_df["previous_rank"].notna()]
+        if not valid_moves.empty:
+            riser = valid_moves.sort_values("rank_change", ascending=False).iloc[0]
+            faller = valid_moves.sort_values("rank_change", ascending=True).iloc[0]
+            if riser["rank_change"] > 0 or faller["rank_change"] < 0:
+                m1, m2 = st.columns(2)
+                if riser["rank_change"] > 0:
+                    m1.success(
+                        f"🚀 **Biggest Riser:** {riser['team_name']} ({riser['movement']} to #{riser['rank']}, prev #{int(riser['previous_rank'])})"
+                    )
+                if faller["rank_change"] < 0:
+                    m2.warning(
+                        f"📉 **Biggest Faller:** {faller['team_name']} ({faller['movement']} to #{faller['rank']}, prev #{int(faller['previous_rank'])})"
+                    )
+
     # Filter Controls
     fc1, fc2, fc3 = st.columns([2, 1, 1])
     with fc1:
@@ -140,10 +311,21 @@ def render_power_rankings_tab(
     # Column formatting config
     column_config = {
         "rank": st.column_config.NumberColumn("Rank", format="#%d", width="small"),
+        "movement": st.column_config.TextColumn(
+            "Change",
+            width="small",
+            help="Movement since last week (▲ moved up, ▼ moved down, — unchanged)",
+        ),
         "team_name": st.column_config.TextColumn("Team", width="medium"),
         "conference": st.column_config.TextColumn("Conf", width="small"),
         "tier": st.column_config.TextColumn("Tier", width="small"),
         "record": st.column_config.TextColumn("Record", width="small"),
+        "previous_rank": st.column_config.NumberColumn(
+            "Last Wk",
+            format="#%d",
+            width="small",
+            help="Rank from prior week",
+        ),
         "power_rating": st.column_config.NumberColumn(
             "Overall Rating",
             format="%+.2f",
@@ -170,8 +352,13 @@ def render_power_rankings_tab(
         "ppa_per_play": st.column_config.NumberColumn("EPA/Play Off", format="%+.3f"),
         "ppa_per_play_allowed": st.column_config.NumberColumn("EPA/Play Def", format="%+.3f"),
         "havoc_rate": st.column_config.NumberColumn("Havoc Rate", format="%.1f%%"),
-        "red_zone_td_rate": st.column_config.NumberColumn("RZ TD %", format="%.1f%%"),
-        "red_zone_td_rate_allowed": st.column_config.NumberColumn("RZ TD Def %", format="%.1f%%"),
+        "talent_score": st.column_config.NumberColumn(
+            "Talent Score", format="%.1f", help="247 Composite Roster Talent"
+        ),
+        "stuff_rate": st.column_config.NumberColumn("Stuff Rate Off", format="%.1f%%"),
+        "def_stuff_rate": st.column_config.NumberColumn("Stuff Rate Def", format="%.1f%%"),
+        "line_yards": st.column_config.NumberColumn("Line Yards", format="%.2f"),
+        "power_success": st.column_config.NumberColumn("Power Success", format="%.1f%%"),
         "turnover_margin_pg": st.column_config.NumberColumn("TO Margin/G", format="%+.2f"),
         "time_of_possession_min": st.column_config.NumberColumn("TOP (Min)", format="%.1f"),
     }
@@ -215,8 +402,45 @@ def render_power_rankings_tab(
     )
 
 
+def _load_upcoming_slate_options(
+    data_dir: Path | None, team_names: dict[str | int, str]
+) -> list[dict]:
+    """Load upcoming unplayed games from active processed games.csv or latest predictions run."""
+    if data_dir is None:
+        return []
+    options: list[dict] = []
+    games_csv = data_dir / "processed" / "games.csv"
+    if games_csv.is_file():
+        try:
+            df = pd.read_csv(games_csv)
+            upcoming = df[~df["completed"].astype(bool)]
+            if not upcoming.empty:
+                for _, row in upcoming.sort_values(["game_date", "game_id"]).iterrows():
+                    hid = row["home_team_id"]
+                    aid = row["away_team_id"]
+                    h_name = team_names.get(hid) or team_names.get(str(hid)) or str(hid)
+                    a_name = team_names.get(aid) or team_names.get(str(aid)) or str(aid)
+                    neutral = bool(row.get("neutral_site", False))
+                    stype = str(row.get("season_type", "regular"))
+                    sep = "vs" if neutral else "@"
+                    label = f"[{stype.title()}] {a_name} {sep} {h_name}"
+                    options.append(
+                        {
+                            "label": label,
+                            "home_name": h_name,
+                            "away_name": a_name,
+                            "neutral_site": neutral,
+                        }
+                    )
+        except Exception:
+            pass
+    return options
+
+
 def render_matchup_analyzer_tab(
-    rankings: PowerRankings | None, rankings_df: pd.DataFrame | None
+    rankings: PowerRankings | None,
+    rankings_df: pd.DataFrame | None,
+    data_dir: Path | None = None,
 ) -> None:
     """Render the interactive head-to-head matchup analyzer."""
     st.subheader("⚔️ Head-to-Head Matchup Analyzer")
@@ -241,6 +465,26 @@ def render_matchup_analyzer_tab(
         default_team_a_idx = team_names_list.index("Notre Dame")
     if "Ohio State" in team_names_list:
         default_team_b_idx = team_names_list.index("Ohio State")
+    default_neutral = False
+
+    # Optional quick-load from upcoming/postseason schedule
+    id_to_name = {v: k for k, v in team_options.items()}
+    upcoming_opts = _load_upcoming_slate_options(data_dir, id_to_name)
+    if upcoming_opts:
+        preset_labels = ["Custom Matchup"] + [o["label"] for o in upcoming_opts]
+        picked_preset = st.selectbox(
+            "Quick-Load Scheduled / Bowl Matchup",
+            preset_labels,
+            key="analyzer_preset",
+        )
+        if picked_preset != "Custom Matchup":
+            match = next((o for o in upcoming_opts if o["label"] == picked_preset), None)
+            if match:
+                if match["home_name"] in team_names_list:
+                    default_team_a_idx = team_names_list.index(match["home_name"])
+                if match["away_name"] in team_names_list:
+                    default_team_b_idx = team_names_list.index(match["away_name"])
+                default_neutral = match["neutral_site"]
 
     col_a, col_vs, col_b = st.columns([5, 1, 5])
     with col_a:
@@ -259,15 +503,15 @@ def render_matchup_analyzer_tab(
     team_a_id = team_options[team_a_name]
     team_b_id = team_options[team_b_name]
 
-    # Settings and Adjustments
-    with st.expander("⚙️ Matchup Settings & Key Player / QB Adjustments", expanded=False):
+    # Settings and Adjustments (expanded range for bowl opt-outs / portal transfers)
+    with st.expander("⚙️ Matchup Settings & Key Player / Bowl Opt-Out Adjustments", expanded=False):
         set_col1, set_col2, set_col3 = st.columns(3)
         with set_col1:
-            neutral_site = st.checkbox("Neutral Site Game (No HFA)", value=False)
+            neutral_site = st.checkbox("Neutral Site Game (No HFA)", value=default_neutral)
         with set_col2:
-            adj_a = st.slider(f"{team_a_name} QB/Roster Adj (pts)", -7.0, 7.0, 0.0, 0.5)
+            adj_a = st.slider(f"{team_a_name} QB/Opt-Out Adj (pts)", -14.0, 14.0, 0.0, 0.5)
         with set_col3:
-            adj_b = st.slider(f"{team_b_name} QB/Roster Adj (pts)", -7.0, 7.0, 0.0, 0.5)
+            adj_b = st.slider(f"{team_b_name} QB/Opt-Out Adj (pts)", -14.0, 14.0, 0.0, 0.5)
 
     if team_a_id == team_b_id:
         st.warning("Select two different teams to generate a matchup comparison.")
@@ -320,6 +564,9 @@ def render_matchup_analyzer_tab(
     )
     st.progress(prob_a)
 
+    if comparison.weather_advisory:
+        st.info(f"⛅ **Environmental Impact:** {comparison.weather_advisory}")
+
     # Tale of the Tape Side-by-Side Comparison
     st.subheader("📋 Tale of the Tape (Situational & Efficiency Comparison)")
 
@@ -333,6 +580,16 @@ def render_matchup_analyzer_tab(
     )
 
     tape_data = [
+        {
+            "Metric": "Power Rank",
+            team_a_name: f"#{prof_a.rank} ({prof_a.movement})",
+            "Statistical Edge": (
+                f"👑 {team_a_name} (#{prof_a.rank})"
+                if prof_a.rank < prof_b.rank
+                else (f"👑 {team_b_name} (#{prof_b.rank})" if prof_b.rank < prof_a.rank else "Tied")
+            ),
+            team_b_name: f"#{prof_b.rank} ({prof_b.movement})",
+        },
         {
             "Metric": "Power Rating",
             team_a_name: f"{prof_a.power_rating:+.2f}",
@@ -398,12 +655,12 @@ def render_matchup_analyzer_tab(
             team_b_name: f"{prof_b.third_down_rate:.1%}",
         },
         {
-            "Metric": "Red Zone TD %",
-            team_a_name: f"{prof_a.red_zone_td_rate:.1%}",
+            "Metric": "Havoc Rate (Defense)",
+            team_a_name: f"{prof_a.havoc_rate:.1%}",
             "Statistical Edge": f"👑 {team_a_name}"
-            if prof_a.red_zone_td_rate > prof_b.red_zone_td_rate
+            if prof_a.havoc_rate > prof_b.havoc_rate
             else f"👑 {team_b_name}",
-            team_b_name: f"{prof_b.red_zone_td_rate:.1%}",
+            team_b_name: f"{prof_b.havoc_rate:.1%}",
         },
         {
             "Metric": "Turnover Margin / Game",
@@ -429,5 +686,246 @@ def render_matchup_analyzer_tab(
         },
     ]
 
+    if getattr(prof_a, "talent_score", 0.0) > 0 or getattr(prof_b, "talent_score", 0.0) > 0:
+        tape_data.insert(
+            2,
+            {
+                "Metric": "Roster Talent Composite",
+                team_a_name: f"{prof_a.talent_score:.1f}",
+                "Statistical Edge": f"👑 {team_a_name}"
+                if prof_a.talent_score > prof_b.talent_score
+                else f"👑 {team_b_name}",
+                team_b_name: f"{prof_b.talent_score:.1f}",
+            },
+        )
+
+    if getattr(prof_a, "line_yards", 0.0) > 0 or getattr(prof_b, "line_yards", 0.0) > 0:
+        tape_data.extend(
+            [
+                {
+                    "Metric": "Line Yards (Offense)",
+                    team_a_name: f"{prof_a.line_yards:.2f} yds",
+                    "Statistical Edge": f"👑 {team_a_name}"
+                    if prof_a.line_yards > prof_b.line_yards
+                    else f"👑 {team_b_name}",
+                    team_b_name: f"{prof_b.line_yards:.2f} yds",
+                },
+                {
+                    "Metric": "Defensive Stuff Rate",
+                    team_a_name: f"{prof_a.def_stuff_rate:.1%}",
+                    "Statistical Edge": f"👑 {team_a_name}"
+                    if prof_a.def_stuff_rate > prof_b.def_stuff_rate
+                    else f"👑 {team_b_name}",
+                    team_b_name: f"{prof_b.def_stuff_rate:.1%}",
+                },
+                {
+                    "Metric": "Power Success (Short Yardage)",
+                    team_a_name: f"{prof_a.power_success:.1%}",
+                    "Statistical Edge": f"👑 {team_a_name}"
+                    if prof_a.power_success > prof_b.power_success
+                    else f"👑 {team_b_name}",
+                    team_b_name: f"{prof_b.power_success:.1%}",
+                },
+            ]
+        )
+
+    if getattr(prof_a, "ppa_per_play", 0.0) != 0.0 or getattr(prof_b, "ppa_per_play", 0.0) != 0.0:
+        tape_data.extend(
+            [
+                {
+                    "Metric": "EPA / Play (Offense)",
+                    team_a_name: f"{prof_a.ppa_per_play:+.3f}",
+                    "Statistical Edge": f"👑 {team_a_name}"
+                    if prof_a.ppa_per_play > prof_b.ppa_per_play
+                    else f"👑 {team_b_name}",
+                    team_b_name: f"{prof_b.ppa_per_play:+.3f}",
+                },
+                {
+                    "Metric": "Success Rate (Offense)",
+                    team_a_name: f"{prof_a.success_rate:.1%}",
+                    "Statistical Edge": f"👑 {team_a_name}"
+                    if prof_a.success_rate > prof_b.success_rate
+                    else f"👑 {team_b_name}",
+                    team_b_name: f"{prof_b.success_rate:.1%}",
+                },
+            ]
+        )
+
     tape_df = pd.DataFrame(tape_data)
     st.table(tape_df)
+
+    if comparison.edge_summary:
+        with st.expander("⚡ Situational & Trench Edge Breakdown", expanded=True):
+            for edge in comparison.edge_summary:
+                st.markdown(f"- {edge}")
+
+
+def render_postseason_lab_tab(
+    rankings: PowerRankings | None,
+    rankings_df: pd.DataFrame | None,
+    data_dir: Path | None = None,
+) -> None:
+    """Render postseason predictive analysis: CFP/Bowl Bracket Simulator and Matchup Matrix."""
+    st.subheader("🏟️ Postseason Predictive Analysis & Bracket Lab")
+    st.caption(
+        "Use final season Power Rankings to simulate playoff brackets, analyze hypothetical neutral-site "
+        "bowl pairings, and model opt-out or roster impacts."
+    )
+
+    if rankings is None or rankings_df is None or rankings_df.empty:
+        st.info(
+            "Power rankings data is required for postseason predictive analysis. Please assemble games first."
+        )
+        return
+
+    ranked_names = rankings_df["team_name"].tolist()
+    name_to_id = {row["team_name"]: row["team_id"] for _, row in rankings_df.iterrows()}
+
+    bracket_section, matrix_section = st.tabs(
+        ["🏆 CFP / Playoff Bracket Simulator", "🔢 Pairwise Bowl & CFP Matrix"]
+    )
+
+    with bracket_section:
+        c1, c2 = st.columns([1.2, 1.8])
+        with c1:
+            bracket_size = st.selectbox(
+                "Bracket Format",
+                options=[12, 8, 4, 16],
+                index=0,
+                format_func=lambda n: (
+                    "12-Team CFP (Top 4 Byes)" if n == 12 else f"{n}-Team Single Elimination"
+                ),
+                key="postseason_bracket_size",
+            )
+            first_round_home = st.checkbox(
+                "Campus Home-Field Advantage in Round 1",
+                value=True,
+                key="postseason_r1_home",
+                help="Applies calibrated HFA for seeds #5-#8 hosting Round 1 on campus; all Quarterfinals+ are neutral.",
+            )
+        with c2:
+            default_seeds = ranked_names[:bracket_size]
+            selected_teams = st.multiselect(
+                f"Select {bracket_size} Teams (in Seed Order #1 → #{bracket_size})",
+                options=ranked_names,
+                default=default_seeds,
+                max_selections=bracket_size,
+                key="postseason_bracket_teams",
+            )
+
+        roster_adjs: dict[str | int, float] = {}
+        if selected_teams:
+            with st.expander("🩺 Optional Bowl Opt-Out / QB Adjustments (pts)", expanded=False):
+                adj_cols = st.columns(3)
+                for idx, t_name in enumerate(selected_teams):
+                    with adj_cols[idx % 3]:
+                        val = st.number_input(
+                            f"#{idx + 1} {t_name}",
+                            min_value=-14.0,
+                            max_value=14.0,
+                            value=0.0,
+                            step=0.5,
+                            key=f"bracket_adj_{t_name}",
+                        )
+                        if val != 0.0:
+                            roster_adjs[name_to_id[t_name]] = float(val)
+
+        if len(selected_teams) != bracket_size:
+            st.warning(
+                f"Select exactly {bracket_size} teams in seed order to run the bracket simulation "
+                f"(currently {len(selected_teams)} selected)."
+            )
+        else:
+            seed_ids = [name_to_id[t] for t in selected_teams]
+            bracket_df = rankings.simulate_bracket(
+                seed_ids,
+                first_round_home=first_round_home,
+                roster_adjustments=roster_adjs or None,
+            )
+            top_fav = bracket_df.sort_values("prob_champion", ascending=False).iloc[0]
+            k1, k2, k3 = st.columns(3)
+            k1.metric("Projected National Champion", str(top_fav["team_name"]))
+            k2.metric("Title Win Probability", f"{float(top_fav['prob_champion']):.1%}")
+            k3.metric("Simulated Field Size", f"{bracket_size} Teams")
+
+            prob_cols = [c for c in bracket_df.columns if c.startswith("prob_")]
+            col_cfg = {
+                "seed": st.column_config.NumberColumn("Seed", format="#%d", width="small"),
+                "team_name": st.column_config.TextColumn("Team", width="medium"),
+                "power_rank": st.column_config.NumberColumn("Power Rank", format="#%d"),
+                "power_rating": st.column_config.NumberColumn("Rating", format="%+.2f"),
+            }
+            for pcol in prob_cols:
+                label = pcol.replace("prob_", "").title() + " %"
+                col_cfg[pcol] = st.column_config.ProgressColumn(
+                    label, format="%.1f%%", min_value=0.0, max_value=1.0
+                )
+
+            display_bracket = bracket_df.sort_values("prob_champion", ascending=False)
+            show_cols = [c for c in col_cfg if c in display_bracket.columns]
+            st.dataframe(
+                display_bracket[show_cols],
+                column_config=col_cfg,
+                use_container_width=True,
+                hide_index=True,
+            )
+            st.download_button(
+                "📥 Download Bracket Simulation (CSV)",
+                display_bracket.to_csv(index=False),
+                file_name="postseason_bracket_simulation.csv",
+                mime="text/csv",
+            )
+
+    with matrix_section:
+        m1, m2 = st.columns([2.5, 1.0])
+        with m1:
+            matrix_teams = st.multiselect(
+                "Teams to Cross-Compare (2 to 12 teams)",
+                options=ranked_names,
+                default=ranked_names[: min(8, len(ranked_names))],
+                max_selections=12,
+                key="postseason_matrix_teams",
+            )
+        with m2:
+            matrix_neutral = st.checkbox(
+                "Neutral Site Matchups",
+                value=True,
+                key="postseason_matrix_neutral",
+            )
+
+        if len(matrix_teams) < 2:
+            st.info("Select at least 2 teams to generate the pairwise matchup matrix.")
+        else:
+            matrix_ids = [name_to_id[t] for t in matrix_teams]
+            long_df = rankings.matchup_matrix(matrix_ids, neutral_site=matrix_neutral)
+            ordered = [t for t in matrix_teams]
+            prob_pivot = long_df.pivot(
+                index="team_a", columns="team_b", values="win_probability"
+            ).reindex(index=ordered, columns=ordered)
+            spread_pivot = long_df.pivot(
+                index="team_a", columns="team_b", values="projected_spread"
+            ).reindex(index=ordered, columns=ordered)
+
+            view_metric = st.radio(
+                "Matrix Metric (Row Team vs Column Opponent)",
+                ["Win Probability (%)", "Projected Spread (Row Team Margin)"],
+                horizontal=True,
+                key="postseason_matrix_metric",
+            )
+            if view_metric.startswith("Win"):
+                formatted = prob_pivot.map(lambda v: "—" if pd.isna(v) else f"{float(v):.1%}")
+                for t in ordered:
+                    formatted.loc[t, t] = "—"
+                st.dataframe(formatted, use_container_width=True)
+            else:
+                formatted = spread_pivot.map(lambda v: "—" if pd.isna(v) else f"{float(v):+.1f}")
+                for t in ordered:
+                    formatted.loc[t, t] = "—"
+                st.dataframe(formatted, use_container_width=True)
+
+            st.download_button(
+                "📥 Download Pairwise Matchup Data (CSV)",
+                long_df.to_csv(index=False),
+                file_name="postseason_matchup_matrix.csv",
+                mime="text/csv",
+            )

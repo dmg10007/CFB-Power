@@ -30,6 +30,7 @@ from .validation import DataValidationError, validate_games, validate_team_game_
 
 MODEL_NAME = "power_rankings_v1"
 STALE_DAYS = 9
+POSTSEASON_STALE_DAYS = 28
 DEFAULT_MIN_HISTORY_GAMES = 3
 
 
@@ -58,6 +59,30 @@ def _team_names(dataset_manifest: dict, warnings: list) -> dict:
                 f"team names unavailable from snapshot {item.get('run_id', '?')}; showing IDs where missing"
             )
     return names
+
+
+def _game_notes(dataset_manifest: dict) -> dict[int, str]:
+    """Read optional bowl/game notes from hash-verified raw schedule archives."""
+    notes: dict[int, str] = {}
+    for item in dataset_manifest.get("inputs", []):
+        try:
+            snapshot_manifest = Path(item["path"]) / "manifest.json"
+            if _sha256(snapshot_manifest) != item["manifest_sha256"]:
+                continue
+            snapshot = json.loads(snapshot_manifest.read_text(encoding="utf-8"))
+            games_path = Path(snapshot["raw_archive"]) / "games.json"
+            expected = next(
+                entry["sha256"] for entry in snapshot["requests"] if entry["file"] == "games.json"
+            )
+            if _sha256(games_path) != expected:
+                continue
+            for game in json.loads(games_path.read_text(encoding="utf-8")):
+                gid, note = game.get("id"), game.get("notes")
+                if type(gid) is int and isinstance(note, str) and note.strip():
+                    notes[gid] = note.strip()
+        except (OSError, ValueError, KeyError, TypeError, StopIteration):
+            continue
+    return notes
 
 
 def _as_of(value) -> pd.Timestamp:
@@ -93,8 +118,10 @@ def _format_workbook(path: Path, predictions: pd.DataFrame, readme: list) -> Non
         "home_expected_points",
         "away_expected_points",
         "projected_spread_home",
-        "projected_total",
+        "model_spread",
         "market_spread",
+        "estimated_value",
+        "projected_total",
         "market_total",
         "spread_edge",
         "total_edge",
@@ -129,6 +156,15 @@ def predict_upcoming(
     min_history_games: int = DEFAULT_MIN_HISTORY_GAMES,
     model: str = "power_rankings",
     lines_data: list[dict[str, Any]] | None = None,
+    talent_scores: dict[str | int, float] | None = None,
+    returning_production: dict[str | int, float] | None = None,
+    advanced_metrics: dict[str | int, dict[str, float]]
+    | pd.DataFrame
+    | list[dict[str, Any]]
+    | None = None,
+    weather_data: list[dict[str, Any]] | None = None,
+    home_advantage: float | None = None,
+    margin_std: float | None = None,
 ) -> Path:
     """Forecast not-yet-started games from completed games played before their kickoff.
 
@@ -168,6 +204,7 @@ def predict_upcoming(
 
     warnings: list = []
     names = _team_names(manifest, warnings)
+    notes_by_game = _game_notes(manifest)
 
     is_power_model = str(model).lower().startswith("power")
     model_label = "power_rankings_v1" if is_power_model else "rolling_average"
@@ -175,13 +212,40 @@ def predict_upcoming(
     rankings_engine = None
     if is_power_model:
         try:
-            rankings_engine = fit_power_rankings(completed, stats, team_names=names)
+            fit_kwargs: dict[str, Any] = {
+                "team_names": names,
+                "talent_scores": talent_scores,
+                "returning_production": returning_production,
+                "advanced_metrics": advanced_metrics,
+                "margin_std": margin_std,
+            }
+            if home_advantage is not None:
+                fit_kwargs["home_advantage"] = home_advantage
+            rankings_engine = fit_power_rankings(
+                completed,
+                stats,
+                **fit_kwargs,
+            )
         except Exception as exc:
             warnings.append(f"Power rankings fit fallback to rolling average due to: {exc}")
             is_power_model = False
             model_label = "rolling_average"
 
     market_lines: dict[str | int | tuple[str, str], dict[str, Any]] = {}
+    weather_by_game: dict[int | str | tuple[str, str], dict[str, Any]] = {}
+
+    if weather_data is not None:
+        for w in weather_data:
+            if isinstance(w, dict):
+                gid = w.get("id") or w.get("game_id")
+                if gid:
+                    weather_by_game[gid] = w
+                    weather_by_game[str(gid)] = w
+                ht = w.get("homeTeam") or w.get("home_team")
+                at = w.get("awayTeam") or w.get("away_team")
+                if ht and at:
+                    weather_by_game[(str(ht).lower(), str(at).lower())] = w
+
     if lines_data is not None:
         try:
             from .market import parse_consensus_lines
@@ -202,6 +266,23 @@ def predict_upcoming(
                             from .market import parse_consensus_lines
 
                             market_lines.update(parse_consensus_lines(raw_lines))
+                    if not weather_by_game:
+                        for weather_candidate in raw_arch.glob("weather*.json"):
+                            if weather_candidate.is_file():
+                                raw_w = json.loads(weather_candidate.read_text(encoding="utf-8"))
+                                if isinstance(raw_w, list):
+                                    for w in raw_w:
+                                        if isinstance(w, dict):
+                                            gid = w.get("id") or w.get("game_id")
+                                            if gid:
+                                                weather_by_game[gid] = w
+                                                weather_by_game[str(gid)] = w
+                                            ht = w.get("homeTeam") or w.get("home_team")
+                                            at = w.get("awayTeam") or w.get("away_team")
+                                            if ht and at:
+                                                weather_by_game[
+                                                    (str(ht).lower(), str(at).lower())
+                                                ] = w
             except Exception:
                 pass
 
@@ -229,9 +310,23 @@ def predict_upcoming(
                 f"{home_team_name or game.home_team_id}{' (N)' if is_neutral else ''}"
             )
 
+            w_entry = (
+                weather_by_game.get(game.game_id)
+                or weather_by_game.get(str(game.game_id))
+                or (
+                    home_team_name
+                    and away_team_name
+                    and weather_by_game.get((home_team_name.lower(), away_team_name.lower()))
+                )
+                or {}
+            )
+
             if is_power_model and rankings_engine is not None and (home_n > 0 or away_n > 0):
                 comp = rankings_engine.compare_teams(
-                    game.home_team_id, game.away_team_id, neutral_site=is_neutral
+                    game.home_team_id,
+                    game.away_team_id,
+                    neutral_site=is_neutral,
+                    weather=w_entry if w_entry else None,
                 )
                 home = comp.team_a_expected_points
                 away = comp.team_b_expected_points
@@ -267,6 +362,8 @@ def predict_upcoming(
                 )
                 or {}
             )
+            h_disp = home_team_name if home_team_name else str(game.home_team_id)
+            a_disp = away_team_name if away_team_name else str(game.away_team_id)
             m_spread = line_entry.get("market_spread")
             m_total = line_entry.get("market_total")
             edges = compute_market_edges(
@@ -274,11 +371,29 @@ def predict_upcoming(
                 projected_away_points=away,
                 market_spread=m_spread,
                 market_total=m_total,
+                home_team=h_disp,
+                away_team=a_disp,
             )
+
+            wind_spd = (
+                w_entry.get("windSpeed")
+                if w_entry.get("windSpeed") is not None
+                else w_entry.get("wind_speed")
+            )
+            indoors_flag = (
+                bool(w_entry.get("gameIndoors") or w_entry.get("game_indoors"))
+                if w_entry
+                else False
+            )
+            cond_str = w_entry.get("weatherCondition") or w_entry.get("weather_condition")
 
             rows.append(
                 {
                     "game_id": game.game_id,
+                    "season_type": str(getattr(game, "season_type", "regular") or "regular"),
+                    "game_notes": notes_by_game.get(int(game.game_id), "")
+                    if isinstance(game.game_id, (int, np.integer))
+                    else "",
                     "kickoff_utc": game.game_date.strftime("%Y-%m-%d %H:%M UTC"),
                     "matchup": matchup_str,
                     "home_team_id": game.home_team_id,
@@ -291,7 +406,16 @@ def predict_upcoming(
                     "low_history": min(home_n, away_n) < min_history_games,
                     "home_expected_points": home,
                     "away_expected_points": away,
+                    "favorite": edges["favorite"],
+                    "underdog": edges["underdog"],
+                    "model_spread": edges["model_spread"],
+                    "market_spread": edges["market_spread_favorite"],
+                    "model_line": edges["model_line"],
+                    "market_line": edges["market_line"],
+                    "estimated_value": edges["estimated_value"],
+                    "value_pick": edges["value_pick"],
                     "projected_spread_home": spread,
+                    "market_spread_home": m_spread,
                     "projected_total": total,
                     "home_win_probability": prob,
                     "home_score_low": score_low_h,
@@ -299,11 +423,13 @@ def predict_upcoming(
                     "away_score_low": score_low_a,
                     "away_score_high": score_high_a,
                     "confidence_tier": conf_tier,
-                    "market_spread": m_spread,
                     "market_total": m_total,
                     "spread_edge": edges["spread_edge"],
                     "total_edge": edges["total_edge"],
                     "value_tier": edges["value_tier"],
+                    "wind_speed": wind_spd,
+                    "game_indoors": indoors_flag,
+                    "weather_condition": cond_str,
                     "model": model_label,
                 }
             )
@@ -313,7 +439,12 @@ def predict_upcoming(
     predictions = pd.DataFrame(rows)
     data_through = completed["game_date"].max()
     age_days = (moment - data_through).total_seconds() / 86400
-    if age_days > STALE_DAYS:
+    is_postseason_slate = (
+        "season_type" in predictions.columns
+        and predictions["season_type"].astype(str).str.lower().eq("postseason").all()
+    )
+    stale_limit = POSTSEASON_STALE_DAYS if is_postseason_slate else STALE_DAYS
+    if age_days > stale_limit:
         warnings.append(
             f"latest completed game is {age_days:.0f} days before as-of time; capture recent weeks before relying on these forecasts"
         )
@@ -340,8 +471,11 @@ def predict_upcoming(
         if is_power_model
         else "rolling_average: average of a team's season points scored and the opponent's season points allowed"
     )
+    eff_hfa = (
+        rankings_engine.home_advantage if is_power_model and rankings_engine is not None else 2.5
+    )
     hfa_desc = (
-        "+2.5 points explicit home-field advantage (neutral-site games adjusted to 0.0)"
+        f"+{eff_hfa:.2f} points explicit home-field advantage (neutral-site games adjusted to 0.0)"
         if is_power_model
         else "No home-field adjustment is applied; 'home' is the listed home team."
     )

@@ -67,6 +67,14 @@ def _select(payload, season, season_type, week):
             raise DataValidationError("schedule response is outside requested week")
         if type(game.get("completed")) is not bool:
             raise DataValidationError("invalid completed flag")
+        if not game["completed"] and (
+            game.get("homeId") is None
+            or game.get("awayId") is None
+            or str(game.get("homeTeam") or "").strip().upper() == "TBD"
+            or str(game.get("awayTeam") or "").strip().upper() == "TBD"
+        ):
+            exclusions.append({"game_id": game_id, "reason": "tbd_matchup"})
+            continue
         classes = [game.get("homeClassification"), game.get("awayClassification")]
         if any(value not in ("fbs", "fcs") for value in classes):
             raise DataValidationError("missing or unsupported team classification")

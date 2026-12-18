@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from typing import Any
 
@@ -10,7 +11,10 @@ import pandas as pd
 from cfb_power.schemas import GAME_COLUMNS, TEAM_GAME_STAT_COLUMNS
 from cfb_power.validation import DataValidationError
 
+logger = logging.getLogger(__name__)
+
 PLAY_COUNT_BASIS = "passing_attempts_plus_rushing_attempts_proxy"
+MAX_YARDAGE_DISCREPANCY = 50
 
 
 def _integer(value: Any, label: str, minimum: int | None = 0) -> int:
@@ -169,8 +173,22 @@ def normalize_cfbd_canonical(
             total = _integer(values.get("totalYards"), "totalYards", None)
             passing = _integer(values.get("netPassingYards"), "netPassingYards", None)
             rushing = _integer(values.get("rushingYards"), "rushingYards", None)
+            discrepancy = abs(total - (passing + rushing))
+            if discrepancy > MAX_YARDAGE_DISCREPANCY:
+                raise DataValidationError(
+                    f"game {game_id}: yardage components disagree (total={total}, passing={passing}, rushing={rushing})"
+                )
             if total != passing + rushing:
-                raise DataValidationError(f"game {game_id}: yardage components disagree")
+                logger.warning(
+                    "game %s: total yards (%d) disagreed with passing (%d) + rushing (%d); "
+                    "reconciled to %d",
+                    game_id,
+                    total,
+                    passing,
+                    rushing,
+                    passing + rushing,
+                )
+                total = passing + rushing
             rows.append(
                 {
                     "game_id": game_id,

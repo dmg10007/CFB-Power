@@ -292,6 +292,7 @@ def power_rankings(
         header_style="bold cyan",
     )
     table.add_column("Rank", justify="right", style="bold")
+    table.add_column("Chg", justify="center")
     table.add_column("Team", style="bold white")
     table.add_column("Conf", style="cyan")
     table.add_column("Rating", justify="right", style="green")
@@ -306,8 +307,22 @@ def power_rankings(
     table.add_column("TO Marg", justify="right")
 
     for _, row in df.head(top).iterrows():
+        move_val = str(row.get("movement", "—"))
+        rc = row.get("rank_change", 0)
+        if pd.isna(rc):
+            rc = 0
+        if move_val == "NEW":
+            chg_style = "[cyan]NEW[/]"
+        elif rc > 0:
+            chg_style = f"[green]{move_val}[/]"
+        elif rc < 0:
+            chg_style = f"[red]{move_val}[/]"
+        else:
+            chg_style = f"[dim]{move_val}[/]"
+
         table.add_row(
             str(row["rank"]),
+            chg_style,
             str(row["team_name"]),
             str(row.get("conference", "FBS")),
             f"{row['power_rating']:+.1f}",
@@ -335,6 +350,13 @@ def compare(
         "-h",
         help="Explicit home team (defaults to Team A if not neutral)",
     ),
+    adj_a: float = typer.Option(
+        0.0, "--adj-a", help="Point adjustment for Team A (e.g. -4.0 for bowl opt-out/QB injury)"
+    ),
+    adj_b: float = typer.Option(
+        0.0, "--adj-b", help="Point adjustment for Team B (e.g. -4.0 for bowl opt-out/QB injury)"
+    ),
+    season: int | None = typer.Option(None, "--season", "-s", help="Filter to specific season"),
     dataset: str | None = typer.Option(
         None,
         "--dataset",
@@ -345,6 +367,8 @@ def compare(
     """Compare any two teams head-to-head and project score, spread, and statistical edges."""
     paths = Paths()
     games, stats, names = _resolve_source_data(paths, dataset=dataset)
+    if season is not None:
+        games = games[games["season"] == season]
     rankings = fit_power_rankings(games, stats, team_names=names)
 
     try:
@@ -353,6 +377,8 @@ def compare(
             team_b_id=team_b,
             neutral_site=neutral,
             home_team=home_team,
+            team_a_adj=adj_a,
+            team_b_adj=adj_b,
         )
     except KeyError as exc:
         raise typer.BadParameter(str(exc)) from exc
@@ -391,43 +417,8 @@ def compare(
     console.print(table)
 
 
-@app.command(name="sunday-update")
-@app.command(name="weekly-update")
-def sunday_update(
-    season: int = typer.Option(2026, "--season", "-s", help="Season year"),
-    completed_week: int = typer.Option(
-        ..., "--completed-week", "-c", help="Week that just finished"
-    ),
-    upcoming_week: int = typer.Option(
-        ..., "--upcoming-week", "-u", help="Upcoming week to forecast"
-    ),
-    api_key: str | None = typer.Option(
-        None, "--api-key", "-k", envvar="CFBD_API_KEY", help="CFBD API key"
-    ),
-    min_history: int = typer.Option(3, "--min-history", help="Minimum prior games threshold"),
-    offline: bool = typer.Option(
-        False,
-        "--offline",
-        help="Run offline using existing downloaded dataset without CFBD API calls",
-    ),
-) -> None:
-    """Execute Sunday model evaluation, adaptive calibration, and next week's power ranking forecasts."""
-    from .weekly_update import run_sunday_update
-
-    paths = Paths()
-    console.print(f"[bold green]Starting Sunday update cycle for Season {season}...[/]")
-    result = run_sunday_update(
-        data_dir=paths.data_dir,
-        season=season,
-        completed_week=completed_week,
-        upcoming_week=upcoming_week,
-        api_key=api_key,
-        emit=lambda msg: console.print(f"  [cyan]•[/] {msg}"),
-        min_history_games=min_history,
-        offline=offline,
-    )
-
-    # Display evaluation summary
+def _display_update_result(result: object, eval_title: str) -> None:
+    """Render evaluation, calibration, rankings, and export panels for an update run."""
     if result.evaluation:
         ev = result.evaluation
         eval_text = (
@@ -438,9 +429,8 @@ def sunday_update(
         )
     else:
         eval_text = "No previous pregame forecasts found for evaluation; skipped score comparison."
-    console.print(Panel(eval_text, title=f"Week {completed_week} Model Evaluation", expand=False))
+    console.print(Panel(eval_text, title=eval_title, expand=False))
 
-    # Display calibration
     cal = result.calibration
     cal_text = (
         f"Calibrated Home-Field Advantage: [bold green]+{cal.get('calibrated_hfa', 2.5):.2f} pts[/] "
@@ -450,18 +440,29 @@ def sunday_update(
     )
     console.print(Panel(cal_text, title="Adaptive Model Calibration", expand=False))
 
-    # Top teams table
     table = Table(
         title="Updated Power Rankings (Top 10)", show_header=True, header_style="bold magenta"
     )
     table.add_column("Rank", justify="center")
+    has_movement = any("movement" in t for t in result.top_teams)
+    if has_movement:
+        table.add_column("Chg", justify="center")
     table.add_column("Team", style="bold")
     table.add_column("Rating", justify="right")
     table.add_column("Tier", justify="center")
     for t in result.top_teams:
-        table.add_row(
-            str(t["rank"]), str(t["team_name"]), f"{t['power_rating']:+.2f}", str(t["tier"])
-        )
+        row_cells = [str(t["rank"])]
+        if has_movement:
+            m = str(t.get("movement", "—"))
+            rc = t.get("rank_change", 0)
+            if rc and rc > 0:
+                row_cells.append(f"[green]{m}[/]")
+            elif rc and rc < 0:
+                row_cells.append(f"[red]{m}[/]")
+            else:
+                row_cells.append(f"[dim]{m}[/]")
+        row_cells.extend([str(t["team_name"]), f"{t['power_rating']:+.2f}", str(t["tier"])])
+        table.add_row(*row_cells)
     console.print(table)
 
     if result.conference_rankings:
@@ -483,8 +484,300 @@ def sunday_update(
             )
         console.print(conf_table)
 
-    console.print(f"[bold green]✓ Week {upcoming_week} forecasts ready:[/] {result.forecast_dir}")
+    if result.forecast_dir is not None:
+        slate_label = (
+            "Postseason"
+            if result.mode == "postseason" or result.upcoming_season_type == "postseason"
+            else f"Week {result.upcoming_week}"
+        )
+        console.print(
+            f"[bold green]✓ {slate_label} forecasts ready ({result.upcoming_predictions_count} games):[/] {result.forecast_dir}"
+        )
+    elif result.final_rankings_dir is not None:
+        console.print(f"[bold green]✓ Final power rankings saved:[/] {result.final_rankings_dir}")
     console.print(f"[bold green]✓ Updated Excel workbook:[/] {result.workbook_path}")
+
+
+@app.command(name="sunday-update")
+@app.command(name="weekly-update")
+def sunday_update(
+    season: int = typer.Option(2026, "--season", "-s", help="Season year"),
+    completed_week: int | None = typer.Option(
+        None, "--completed-week", "-c", help="Week that just finished"
+    ),
+    upcoming_week: int | None = typer.Option(
+        None, "--upcoming-week", "-u", help="Upcoming week to forecast"
+    ),
+    mode: str = typer.Option(
+        "weekly", "--mode", "-m", help="Update mode: weekly, final, or postseason"
+    ),
+    final: bool = typer.Option(
+        False, "--final", help="Shortcut for --mode final (end-of-season final rankings & export)"
+    ),
+    postseason: bool = typer.Option(
+        False, "--postseason", help="Shortcut for --mode postseason (non-weekly bowls & CFP slate)"
+    ),
+    completed_season_type: str = typer.Option(
+        "regular",
+        "--completed-season-type",
+        help="Season type of completed games (regular/postseason)",
+    ),
+    api_key: str | None = typer.Option(
+        None, "--api-key", "-k", envvar="CFBD_API_KEY", help="CFBD API key"
+    ),
+    min_history: int = typer.Option(3, "--min-history", help="Minimum prior games threshold"),
+    offline: bool = typer.Option(
+        False,
+        "--offline",
+        help="Run offline using existing downloaded dataset without CFBD API calls",
+    ),
+    as_of: str | None = typer.Option(
+        None,
+        "--as-of",
+        help="Optional timestamp cutoff for upcoming game filtering",
+    ),
+) -> None:
+    """Execute weekly, final end-of-season, or postseason model update & forecasts."""
+    from .weekly_update import run_sunday_update
+
+    resolved_mode = "final" if final else ("postseason" if postseason else mode)
+    if resolved_mode == "weekly" and completed_week is None and upcoming_week is None:
+        raise typer.BadParameter(
+            "Weekly mode requires --completed-week and/or --upcoming-week (or use --final / --postseason)."
+        )
+
+    paths = Paths()
+    mode_label = "Sunday" if resolved_mode == "weekly" else resolved_mode
+    console.print(f"[bold green]Starting {mode_label} update cycle for Season {season}...[/]")
+    result = run_sunday_update(
+        data_dir=paths.data_dir,
+        season=season,
+        completed_week=completed_week,
+        upcoming_week=upcoming_week,
+        api_key=api_key,
+        emit=lambda msg: console.print(f"  [cyan]•[/] {msg}"),
+        min_history_games=min_history,
+        offline=offline,
+        as_of=as_of,
+        mode=resolved_mode,
+        completed_season_type=completed_season_type,
+    )
+    eval_title = (
+        f"Week {completed_week} Model Evaluation"
+        if completed_week is not None
+        else f"Season {season} Postseason Model Evaluation"
+    )
+    _display_update_result(result, eval_title)
+
+
+@app.command(name="final-update")
+def final_update(
+    season: int = typer.Option(2026, "--season", "-s", help="Season year"),
+    completed_week: int | None = typer.Option(
+        None, "--completed-week", "-c", help="Optional final regular-season week to ingest/evaluate"
+    ),
+    season_type: str = typer.Option(
+        "regular", "--season-type", help="Season type of final set (regular or postseason)"
+    ),
+    api_key: str | None = typer.Option(
+        None, "--api-key", "-k", envvar="CFBD_API_KEY", help="CFBD API key"
+    ),
+    min_history: int = typer.Option(3, "--min-history", help="Minimum prior games threshold"),
+    offline: bool = typer.Option(
+        False, "--offline", help="Run offline using existing downloaded dataset"
+    ),
+    as_of: str | None = typer.Option(None, "--as-of", help="Optional timestamp cutoff"),
+) -> None:
+    """Finalize end-of-season Power Rankings, calibration, and Excel exports without an upcoming week."""
+    from .weekly_update import run_sunday_update
+
+    paths = Paths()
+    console.print(f"[bold green]Running final end-of-season set for Season {season}...[/]")
+    result = run_sunday_update(
+        data_dir=paths.data_dir,
+        season=season,
+        completed_week=completed_week,
+        upcoming_week=None,
+        api_key=api_key,
+        emit=lambda msg: console.print(f"  [cyan]•[/] {msg}"),
+        min_history_games=min_history,
+        offline=offline,
+        as_of=as_of,
+        mode="final",
+        completed_season_type=season_type,
+    )
+    eval_title = (
+        f"Week {completed_week} Final Evaluation"
+        if completed_week is not None
+        else f"Season {season} Final Evaluation"
+    )
+    _display_update_result(result, eval_title)
+
+
+@app.command(name="postseason-update")
+def postseason_update(
+    season: int = typer.Option(2026, "--season", "-s", help="Season year"),
+    completed_week: int | None = typer.Option(
+        None,
+        "--completed-week",
+        "-c",
+        help="Optional final regular-season week to ingest/evaluate before forecasting bowls",
+    ),
+    completed_season_type: str = typer.Option(
+        "regular", "--completed-season-type", help="Season type for --completed-week"
+    ),
+    api_key: str | None = typer.Option(
+        None, "--api-key", "-k", envvar="CFBD_API_KEY", help="CFBD API key"
+    ),
+    min_history: int = typer.Option(3, "--min-history", help="Minimum prior games threshold"),
+    offline: bool = typer.Option(
+        False, "--offline", help="Run offline using existing downloaded dataset"
+    ),
+    as_of: str | None = typer.Option(None, "--as-of", help="Optional timestamp cutoff"),
+) -> None:
+    """Ingest non-weekly postseason slate (Bowls & CFP), update rankings, and forecast matchups."""
+    from .weekly_update import run_sunday_update
+
+    paths = Paths()
+    console.print(
+        f"[bold green]Running postseason update & bowl/CFP forecasts for Season {season}...[/]"
+    )
+    result = run_sunday_update(
+        data_dir=paths.data_dir,
+        season=season,
+        completed_week=completed_week,
+        upcoming_week=None,
+        api_key=api_key,
+        emit=lambda msg: console.print(f"  [cyan]•[/] {msg}"),
+        min_history_games=min_history,
+        offline=offline,
+        as_of=as_of,
+        mode="postseason",
+        completed_season_type=completed_season_type,
+        upcoming_season_type="postseason",
+    )
+    eval_title = (
+        f"Week {completed_week} Model Evaluation"
+        if completed_week is not None
+        else f"Season {season} Postseason Evaluation"
+    )
+    _display_update_result(result, eval_title)
+
+
+@app.command(name="simulate-bracket")
+def simulate_bracket_cmd(
+    teams: str | None = typer.Option(
+        None,
+        "--teams",
+        "-t",
+        help="Comma-separated seeded teams (4, 8, 12, or 16). Defaults to top N ranked teams.",
+    ),
+    size: int = typer.Option(
+        12, "--size", help="Bracket size if --teams is omitted (4, 8, 12, or 16)"
+    ),
+    neutral_first_round: bool = typer.Option(
+        False,
+        "--neutral-first-round",
+        help="Use neutral sites for Round 1 instead of higher-seed campus",
+    ),
+    season: int | None = typer.Option(None, "--season", "-s", help="Filter to specific season"),
+    dataset: str | None = typer.Option(None, "--dataset", "-d", help="Optional dataset ID or path"),
+) -> None:
+    """Simulate a 4, 8, 12, or 16-team playoff bracket using opponent-adjusted Power Rankings."""
+    paths = Paths()
+    games, stats, names = _resolve_source_data(paths, dataset=dataset)
+    if season is not None:
+        games = games[games["season"] == season]
+    rankings = fit_power_rankings(games, stats, team_names=names)
+    df = rankings.to_dataframe()
+    if teams:
+        seeds = [item.strip() for item in teams.split(",") if item.strip()]
+    else:
+        if size not in (4, 8, 12, 16):
+            raise typer.BadParameter("--size must be 4, 8, 12, or 16")
+        seeds = df.head(size)["team_id"].tolist()
+
+    try:
+        bracket_df = rankings.simulate_bracket(seeds, first_round_home=not neutral_first_round)
+    except (KeyError, ValueError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+    table = Table(
+        title=f"CFP / Postseason Bracket Simulation ({len(seeds)}-Team)",
+        show_header=True,
+        header_style="bold cyan",
+    )
+    table.add_column("Seed", justify="right")
+    table.add_column("Team", style="bold")
+    table.add_column("Power Rank", justify="right")
+    table.add_column("Rating", justify="right")
+    prob_cols = [c for c in bracket_df.columns if c.startswith("prob_")]
+    for col in prob_cols:
+        table.add_column(col.replace("prob_", "").title() + " %", justify="right")
+    for _, row in bracket_df.iterrows():
+        cells = [
+            f"#{int(row['seed'])}",
+            str(row["team_name"]),
+            f"#{int(row['power_rank'])}",
+            f"{row['power_rating']:+.1f}",
+        ]
+        for col in prob_cols:
+            cells.append(f"{float(row[col]):.1%}")
+        table.add_row(*cells)
+    console.print(table)
+
+
+@app.command(name="matchup-matrix")
+def matchup_matrix_cmd(
+    teams: str | None = typer.Option(
+        None,
+        "--teams",
+        "-t",
+        help="Comma-separated team IDs or names. Defaults to top N ranked teams.",
+    ),
+    top: int = typer.Option(
+        8, "--top", min=2, max=16, help="Number of top teams if --teams omitted"
+    ),
+    neutral: bool = typer.Option(True, "--neutral/--home-away", help="Neutral-site vs Team A home"),
+    season: int | None = typer.Option(None, "--season", "-s", help="Filter to specific season"),
+    dataset: str | None = typer.Option(None, "--dataset", "-d", help="Optional dataset ID or path"),
+) -> None:
+    """Display a pairwise win-probability and spread matrix for postseason matchup analysis."""
+    paths = Paths()
+    games, stats, names = _resolve_source_data(paths, dataset=dataset)
+    if season is not None:
+        games = games[games["season"] == season]
+    rankings = fit_power_rankings(games, stats, team_names=names)
+    df = rankings.to_dataframe()
+    if teams:
+        team_list = [item.strip() for item in teams.split(",") if item.strip()]
+    else:
+        team_list = df.head(top)["team_id"].tolist()
+    try:
+        matrix_df = rankings.matchup_matrix(team_list, neutral_site=neutral)
+    except KeyError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+    ordered_names = list(dict.fromkeys(matrix_df["team_a"].tolist()))
+    table = Table(
+        title=f"Postseason Matchup Matrix ({'Neutral Site' if neutral else 'Row Team Home'})",
+        show_header=True,
+        header_style="bold magenta",
+    )
+    table.add_column("Team vs Opp", style="bold")
+    for opp in ordered_names:
+        table.add_column(opp[:12], justify="center")
+    lookup = {(row["team_a"], row["team_b"]): row for _, row in matrix_df.iterrows()}
+    for team_a in ordered_names:
+        cells = [team_a]
+        for team_b in ordered_names:
+            if team_a == team_b:
+                cells.append("—")
+            else:
+                entry = lookup[(team_a, team_b)]
+                cells.append(f"{entry['win_probability']:.0%} ({entry['projected_spread']:+.1f})")
+        table.add_row(*cells)
+    console.print(table)
 
 
 if __name__ == "__main__":

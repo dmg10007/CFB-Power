@@ -80,7 +80,11 @@ def render_results(root, data_dir, busy):
     import pandas as pd
     import streamlit as st
 
-    from .dashboard_service import read_key
+    from .dashboard_service import (
+        convert_kickoff_series,
+        get_timezone_abbreviation,
+        read_key,
+    )
     from .ingestion.cfbd_client import CfbdClient, CfbdHttpError
     from .results_report import ReportError, generate_report
 
@@ -98,14 +102,24 @@ def render_results(root, data_dir, busy):
             disabled=busy,
         )
     )
-    week = int(
-        st.number_input(
-            "Report week", min_value=0, max_value=30, value=7, key="report_week", disabled=busy
-        )
-    )
     season_type = st.selectbox(
         "Report season type", ["regular", "postseason"], key="report_season_type", disabled=busy
     )
+    all_postseason = False
+    if season_type == "postseason":
+        all_postseason = st.checkbox(
+            "All postseason games (no week filter)",
+            value=True,
+            key="report_all_postseason",
+            disabled=busy,
+        )
+    week: int | None = None
+    if not all_postseason:
+        week = int(
+            st.number_input(
+                "Report week", min_value=0, max_value=30, value=15, key="report_week", disabled=busy
+            )
+        )
     st.caption(
         "One schedule/final-score request per click; no box-score capture or model training. Existing reports can be viewed without a request."
     )
@@ -213,8 +227,14 @@ def render_results(root, data_dir, busy):
     ):
         games["matchup"] = games["away_team"].astype(str) + " @ " + games["home_team"].astype(str)
 
+    active_tz = st.session_state.get("selected_tz", "US/Eastern (ET)")
+    tz_abbrev = get_timezone_abbreviation(active_tz)
+    if "kickoff_utc" in games.columns:
+        games["kickoff_utc"] = convert_kickoff_series(games["kickoff_utc"], active_tz)
+
     results_config = {
         "matchup": st.column_config.TextColumn("Matchup", width="medium"),
+        "kickoff_utc": st.column_config.TextColumn(f"Kickoff ({tz_abbrev})"),
         "status": st.column_config.TextColumn("Status", width="small"),
         "winner_correct": st.column_config.CheckboxColumn("Pick Correct?"),
         "actual_home_points": st.column_config.NumberColumn("Actual Home", format="%d"),

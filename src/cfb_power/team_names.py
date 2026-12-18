@@ -370,6 +370,75 @@ def enrich_predictions_frame(
         else:
             df["matchup"] = df["away_team"].astype(str) + " @ " + df["home_team"].astype(str)
 
+    if "favorite" not in df.columns and (
+        "home_expected_points" in df.columns or "projected_spread_home" in df.columns
+    ):
+        from .market import compute_market_edges
+
+        favs: list[str] = []
+        mod_spreads: list[float] = []
+        mkt_spreads: list[float | None] = []
+        est_vals: list[float | None] = []
+        val_picks: list[str | None] = []
+
+        for _, row in df.iterrows():
+            h_pts = row.get("home_expected_points")
+            a_pts = row.get("away_expected_points")
+            h_team = str(row.get("home_team", "Home"))
+            a_team = str(row.get("away_team", "Away"))
+
+            if pd.isna(h_pts) or pd.isna(a_pts):
+                spr = row.get("projected_spread_home", 0.0)
+                h_pts = float(spr) / 2.0 if not pd.isna(spr) else 0.0
+                a_pts = -float(spr) / 2.0 if not pd.isna(spr) else 0.0
+
+            m_spread = row.get("market_spread_home", row.get("market_spread"))
+            m_spread_val = (
+                float(m_spread) if m_spread is not None and not pd.isna(m_spread) else None
+            )
+
+            m_tot = row.get("market_total")
+            m_tot_val = float(m_tot) if m_tot is not None and not pd.isna(m_tot) else None
+
+            try:
+                edges = compute_market_edges(
+                    projected_home_points=float(h_pts or 0.0),
+                    projected_away_points=float(a_pts or 0.0),
+                    market_spread=m_spread_val,
+                    market_total=m_tot_val,
+                    home_team=h_team,
+                    away_team=a_team,
+                )
+            except TypeError:
+                edges = compute_market_edges(
+                    float(h_pts or 0.0),
+                    float(a_pts or 0.0),
+                    m_spread_val,
+                    m_tot_val,
+                )
+
+            favs.append(
+                edges.get("favorite")
+                or (h_team if float(h_pts or 0) >= float(a_pts or 0) else a_team)
+            )
+            mod_spreads.append(
+                edges.get(
+                    "model_spread",
+                    round(float(a_pts or 0) - float(h_pts or 0), 1),
+                )
+            )
+            mkt_spreads.append(edges.get("market_spread_favorite", m_spread_val))
+            est_vals.append(edges.get("estimated_value", 0.0))
+            val_picks.append(edges.get("value_pick"))
+
+        df["favorite"] = favs
+        df["model_spread"] = mod_spreads
+        if "market_spread_home" not in df.columns and "market_spread" in df.columns:
+            df["market_spread_home"] = df["market_spread"]
+        df["market_spread"] = mkt_spreads
+        df["estimated_value"] = est_vals
+        df["value_pick"] = val_picks
+
     # Reorder columns to put game context and team names up front
     front_cols = [
         "game_id",

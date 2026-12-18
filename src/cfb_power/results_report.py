@@ -167,12 +167,17 @@ def compare(payload, candidates, season, week, season_type):
         seen.add(gid)
         if type(game.get("season")) is not int or type(game.get("week")) is not int:
             raise ReportError("Invalid result season/week types.")
-        if (game.get("season"), game.get("week"), game.get("seasonType")) != (
-            season,
-            week,
-            season_type,
+        if (game.get("season"), game.get("seasonType")) != (season, season_type) or (
+            week is not None and game.get("week") != week
         ):
             raise ReportError("Result response is outside requested season/week/type.")
+        if not game.get("completed") and (
+            game.get("homeId") is None
+            or game.get("awayId") is None
+            or str(game.get("homeTeam") or "").strip().upper() == "TBD"
+            or str(game.get("awayTeam") or "").strip().upper() == "TBD"
+        ):
+            continue
         classes = (game.get("homeClassification"), game.get("awayClassification"))
         if any(value not in ("fbs", "fcs") for value in classes):
             raise ReportError("Missing or unsupported team classification.")
@@ -377,19 +382,18 @@ def workbook(path, summary, games, provenance):
     book.save(path)
 
 
-def generate_report(*, data_dir, season, week, client, season_type="regular"):
-    if (
-        type(season) is not int
-        or season < 1
-        or type(week) is not int
-        or week < 0
-        or season_type not in ("regular", "postseason")
-    ):
+def generate_report(*, data_dir, season, week=None, client, season_type="regular"):
+    if type(season) is not int or season < 1 or season_type not in ("regular", "postseason"):
+        raise ReportError("Invalid season/week/type.")
+    if season_type == "regular" and (type(week) is not int or week < 0):
+        raise ReportError("Invalid season/week/type.")
+    if week is not None and (type(week) is not int or week < 0):
         raise ReportError("Invalid season/week/type.")
     candidates, inputs = forecasts(data_dir)
-    payload = client.get_json(
-        "/games", {"year": season, "week": week, "seasonType": season_type, "classification": "fbs"}
-    )
+    params = {"year": season, "seasonType": season_type, "classification": "fbs"}
+    if week is not None:
+        params["week"] = week
+    payload = client.get_json("/games", params)
     captured = datetime.now(UTC).isoformat()
     games, exclusions = compare(payload, candidates, season, week, season_type)
     summary = summarize(games)

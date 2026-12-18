@@ -91,20 +91,23 @@ def compute_market_edges(
     projected_away_points: float,
     market_spread: float | None,
     market_total: float | None,
+    home_team: str = "Home",
+    away_team: str = "Away",
+    **kwargs: Any,
 ) -> dict[str, Any]:
     """Compute spread and total edges against betting market lines.
 
-    Convention:
-    - market_spread: home point spread (e.g. -6.5 means Home is favored by 6.5)
-    - model_home_spread: projected_away - projected_home (e.g. 24 - 31 = -7.0 means Home favored by 7.0)
-    - spread_edge = market_spread - model_home_spread:
-        * Positive edge (> 0) means value is on Home covering (e.g. -3.5 - (-7.0) = +3.5 pts on Home)
-        * Negative edge (< 0) means value is on Away covering (e.g. -10.0 - (-7.0) = -3.0 pts on Away)
-    - total_edge = model_total - market_total:
-        * Positive edge (> 0) means value is on the OVER
-        * Negative edge (< 0) means value is on the UNDER
+    Favorite-relative convention:
+    - Favorite is determined by the market line (or by the model projection if unlined).
+    - market_spread_favorite: point spread on the favorite (e.g. -13.5).
+    - model_spread_favorite: model's projected point spread on that same favorite (e.g. -8.2).
+    - estimated_value: absolute point edge between model spread and market spread.
+    - value_pick: specific betting side with value (e.g. 'Florida Atlantic +13.5' or 'Middle Tennessee -3.0').
+
+    Home-relative metrics (model_home_spread, spread_edge) are preserved for backward compatibility.
     """
     model_home_spread = round(projected_away_points - projected_home_points, 1)
+    model_home_margin = round(projected_home_points - projected_away_points, 1)
     model_total = round(projected_home_points + projected_away_points, 1)
 
     spread_edge = None
@@ -115,8 +118,86 @@ def compute_market_edges(
     if market_total is not None:
         total_edge = round(model_total - market_total, 1)
 
+    # Determine Favorite and Underdog
+    favorite_is_home = True
+    if market_spread is not None:
+        if market_spread < 0:
+            favorite = home_team
+            underdog = away_team
+            favorite_is_home = True
+            market_spread_favorite = round(market_spread, 1)
+            model_spread_favorite = round(-model_home_margin, 1)
+        elif market_spread > 0:
+            favorite = away_team
+            underdog = home_team
+            favorite_is_home = False
+            market_spread_favorite = round(-market_spread, 1)
+            model_spread_favorite = round(model_home_margin, 1)
+        else:  # Pick'em (0.0)
+            if model_home_margin >= 0:
+                favorite = home_team
+                underdog = away_team
+                favorite_is_home = True
+            else:
+                favorite = away_team
+                underdog = home_team
+                favorite_is_home = False
+            market_spread_favorite = 0.0
+            model_spread_favorite = round(-abs(model_home_margin), 1)
+    else:
+        # No market line: model determines favorite
+        if model_home_margin >= 0:
+            favorite = home_team
+            underdog = away_team
+            favorite_is_home = True
+            market_spread_favorite = None
+            model_spread_favorite = round(-model_home_margin, 1)
+        else:
+            favorite = away_team
+            underdog = home_team
+            favorite_is_home = False
+            market_spread_favorite = None
+            model_spread_favorite = round(model_home_margin, 1)
+
+    # Formatted lines relative to favorite
+    if model_spread_favorite <= 0:
+        model_line = f"{favorite} {model_spread_favorite:.1f}"
+    else:
+        model_line = f"{underdog} -{model_spread_favorite:.1f}"
+
+    market_line = (
+        f"{favorite} {market_spread_favorite:.1f}" if market_spread_favorite is not None else None
+    )
+
+    # Direct Comparison & Estimated Value
+    estimated_value = None
+    value_pick = None
+    value_side = None
+
+    if market_spread_favorite is not None and model_spread_favorite is not None:
+        diff = round(market_spread_favorite - model_spread_favorite, 1)
+        if diff > 0.0:
+            # Model projects favorite to cover market spread by diff points
+            estimated_value = diff
+            value_pick = f"{favorite} {market_spread_favorite:.1f}"
+            value_side = "Favorite"
+        elif diff < 0.0:
+            # Model projects underdog to cover market spread by abs(diff) points
+            estimated_value = abs(diff)
+            underdog_line = abs(market_spread_favorite)
+            value_pick = f"{underdog} +{underdog_line:.1f}"
+            value_side = "Underdog"
+        else:
+            estimated_value = 0.0
+            value_pick = "Aligned / Push"
+            value_side = "Aligned"
+
     # Determine value tier
-    abs_sp = abs(spread_edge) if spread_edge is not None else 0.0
+    abs_sp = (
+        estimated_value
+        if estimated_value is not None
+        else (abs(spread_edge) if spread_edge is not None else 0.0)
+    )
     abs_tot = abs(total_edge) if total_edge is not None else 0.0
 
     if abs_sp >= 3.5 or abs_tot >= 4.0:
@@ -128,17 +209,32 @@ def compute_market_edges(
 
     # Edge summary string
     edge_notes: list[str] = []
-    if spread_edge is not None and abs_sp >= 1.5:
+    if estimated_value is not None and estimated_value >= 1.5 and value_pick:
+        edge_notes.append(f"{value_pick} Spread Edge: {estimated_value:+.1f} pts")
+    elif spread_edge is not None and abs_sp >= 1.5:
         side = "Home" if spread_edge > 0 else "Away"
         edge_notes.append(f"{side} Spread Edge: {abs_sp:+.1f} pts")
+
     if total_edge is not None and abs_tot >= 2.0:
         over_under = "OVER" if total_edge > 0 else "UNDER"
         edge_notes.append(f"{over_under} Edge: {abs_tot:+.1f} pts")
 
     return {
         "model_home_spread": model_home_spread,
-        "market_spread": market_spread,
+        "market_spread": market_spread,  # preserved for backward compatibility
+        "market_spread_home": market_spread,
+        "market_spread_favorite": market_spread_favorite,
+        "model_spread_favorite": model_spread_favorite,
+        "favorite": favorite,
+        "underdog": underdog,
+        "favorite_is_home": favorite_is_home,
+        "model_spread": model_spread_favorite,
+        "model_line": model_line,
+        "market_line": market_line,
         "spread_edge": spread_edge,
+        "estimated_value": estimated_value,
+        "value_pick": value_pick,
+        "value_side": value_side,
         "model_total": model_total,
         "market_total": market_total,
         "total_edge": total_edge,

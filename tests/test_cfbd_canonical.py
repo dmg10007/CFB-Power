@@ -101,13 +101,34 @@ def test_zero_turnovers_remain_zero(payloads):
         ("turnovers", "1.5"),
         ("rushingAttempts", "-1"),
         ("totalPenaltiesYards", "11/90"),
-        ("totalYards", "280"),
+        ("totalYards", "400"),
     ],
 )
 def test_malformed_or_inconsistent_statistics_fail(payloads, category, value):
     games, boxes = payloads
     set_stat(boxes, category, value)
     with pytest.raises(DataValidationError):
+        normalize_cfbd_canonical(games, boxes)
+
+
+def test_minor_yardage_discrepancy_reconciled(payloads):
+    games, boxes = payloads
+    # TCU in payload has passing=175, rushing=106 -> sum 281
+    # Set totalYards to 280 (1-yard difference, within 50-yard tolerance)
+    set_stat(boxes, "totalYards", "280")
+    _, stats = normalize_cfbd_canonical(games, boxes)
+    tcu = stats[stats["team_id"] == 2628].iloc[0]
+    assert tcu["total_yards"] == 281
+    assert tcu["passing_yards"] == 175
+    assert tcu["rushing_yards"] == 106
+
+
+def test_gross_yardage_discrepancy_fails(payloads):
+    games, boxes = payloads
+    # TCU passing=175, rushing=106 -> sum 281
+    # Set totalYards to 350 (>50 yard discrepancy)
+    set_stat(boxes, "totalYards", "350")
+    with pytest.raises(DataValidationError, match="yardage components disagree"):
         normalize_cfbd_canonical(games, boxes)
 
 

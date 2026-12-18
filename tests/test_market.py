@@ -55,13 +55,20 @@ def test_compute_market_edges_home_favorite():
         projected_away_points=24.0,
         market_spread=-3.5,
         market_total=50.0,
+        home_team="Georgia",
+        away_team="Florida",
     )
     assert edges["model_home_spread"] == -7.0
     assert edges["spread_edge"] == 3.5
     assert edges["model_total"] == 55.0
     assert edges["total_edge"] == 5.0
     assert edges["value_tier"] == "Strong Value"
-    assert any("Home Spread Edge" in note for note in edges["edge_notes"])
+    assert edges["favorite"] == "Georgia"
+    assert edges["model_spread"] == -7.0
+    assert edges["market_spread_favorite"] == -3.5
+    assert edges["estimated_value"] == 3.5
+    assert edges["value_pick"] == "Georgia -3.5"
+    assert any("Spread Edge" in note for note in edges["edge_notes"])
     assert any("OVER Edge" in note for note in edges["edge_notes"])
 
 
@@ -74,10 +81,37 @@ def test_compute_market_edges_away_value():
         projected_away_points=24.0,
         market_spread=-4.0,
         market_total=45.0,
+        home_team="Florida",
+        away_team="Georgia",
     )
     assert edges["spread_edge"] == -7.0
     assert edges["value_tier"] == "Strong Value"
-    assert any("Away Spread Edge" in note for note in edges["edge_notes"])
+    assert edges["favorite"] == "Florida"
+    assert edges["market_spread_favorite"] == -4.0
+    assert edges["model_spread"] == 3.0
+    assert edges["estimated_value"] == 7.0
+    assert edges["value_pick"] == "Georgia +4.0"
+    assert any("Spread Edge" in note for note in edges["edge_notes"])
+
+
+def test_compute_market_edges_away_favorite_underdog_value():
+    # Model: Home 22.4 (Charlotte), Away 26.1 (Tulane) -> Model has Tulane by 3.7 (-3.7)
+    # Market: Home spread +10.0 -> Tulane favored by 10.0 (Tulane -10.0)
+    # Estimated Value: (-3.7) vs (-10.0) -> +6.3 pts on Underdog Charlotte (+10.0)
+    edges = compute_market_edges(
+        projected_home_points=22.4,
+        projected_away_points=26.1,
+        market_spread=10.0,
+        market_total=48.5,
+        home_team="Charlotte",
+        away_team="Tulane",
+    )
+    assert edges["favorite"] == "Tulane"
+    assert edges["market_spread_favorite"] == -10.0
+    assert edges["model_spread"] == -3.7
+    assert edges["estimated_value"] == 6.3
+    assert edges["value_pick"] == "Charlotte +10.0"
+    assert edges["value_tier"] == "Strong Value"
 
 
 def test_evaluate_market_performance_ats_and_totals():

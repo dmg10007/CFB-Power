@@ -2,6 +2,7 @@
 
 import queue
 import threading
+import time
 
 
 def render_review(data_dir, busy):
@@ -10,6 +11,28 @@ def render_review(data_dir, busy):
 
     from .dataset_workflow import discover_snapshots
     from .revisions import inspect_snapshots, resume_review
+
+    if "job" in st.session_state:
+        thread, events = st.session_state.job
+        while True:
+            try:
+                kind, message = events.get_nowait()
+                st.session_state.messages.append((kind, message))
+            except queue.Empty:
+                break
+        for kind, message in st.session_state.get("messages", []):
+            if kind == "error":
+                st.error(message)
+            elif kind == "done":
+                st.success(f"Forecast published: {message}")
+            else:
+                st.write(message)
+        if thread.is_alive():
+            st.caption(
+                "Working. Keep this server running; closing the app process interrupts the job."
+            )
+            time.sleep(1)
+            st.rerun()
 
     if st.button("Review existing snapshots (no API requests)", disabled=busy):
         try:
@@ -21,11 +44,15 @@ def render_review(data_dir, busy):
         return
     st.subheader("Review data revisions")
     if not plan["conflicts"]:
-        st.info("No conflicting versions found. Use Update & forecast to refresh data.")
+        st.info("No conflicting versions found. All local snapshots are consistent.")
         return
     st.warning(
         "Choose one complete game version for EVERY conflict. No version is accepted automatically. Approval applies only to this build; original snapshots are retained."
     )
+    if st.button("Select latest for all", disabled=busy):
+        for game_id, versions in plan["conflicts"].items():
+            st.session_state[f"revision-{plan['token']}-{game_id}"] = versions[-1]["run_id"]
+        st.rerun()
     decisions = {}
     for game_id, versions in plan["conflicts"].items():
         with st.expander(f"Game {game_id}: {len(versions)} candidate snapshots", expanded=True):

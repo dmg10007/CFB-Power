@@ -41,3 +41,56 @@ def test_get_lines_calls_lines_endpoint():
         result = client.get_lines(season=2026, week=8)
     assert result is response
     get_json.assert_called_once_with("/lines", {"year": 2026, "seasonType": "regular", "week": 8})
+
+
+def test_upgraded_endpoints_client_methods():
+    client = CfbdClient(api_key="test-key")
+
+    with patch.object(client, "get_json", return_value=[{"gameId": 123}]) as mock_get:
+        res = client.get_game_advanced_stats(season=2026, week=8)
+        assert res == [{"gameId": 123}]
+        mock_get.assert_called_once_with(
+            "/stats/game/advanced", {"year": 2026, "seasonType": "regular", "week": 8}
+        )
+
+    with patch.object(
+        client, "get_json", return_value=[{"team": "Georgia", "talent": 950.0}]
+    ) as mock_get:
+        res = client.get_talent(season=2026)
+        assert res == [{"team": "Georgia", "talent": 950.0}]
+        mock_get.assert_called_once_with("/talent", {"year": 2026})
+
+    with patch.object(
+        client, "get_json", return_value=[{"team": "Georgia", "percentPPA": 0.65}]
+    ) as mock_get:
+        res = client.get_returning_production(season=2026)
+        assert res == [{"team": "Georgia", "percentPPA": 0.65}]
+        mock_get.assert_called_once_with("/player/returning", {"year": 2026})
+
+    with patch.object(client, "get_json", return_value=[{"id": 1, "windSpeed": 12.0}]) as mock_get:
+        res = client.get_weather(season=2026, week=8)
+        assert res == [{"id": 1, "windSpeed": 12.0}]
+        mock_get.assert_called_once_with(
+            "/games/weather", {"year": 2026, "seasonType": "regular", "week": 8}
+        )
+
+    with patch.object(client, "get_json", return_value=[{"id": "d1"}]) as mock_get:
+        res = client.get_drives(season=2026, week=8)
+        assert res == [{"id": "d1"}]
+        mock_get.assert_called_once_with(
+            "/drives", {"year": 2026, "seasonType": "regular", "week": 8}
+        )
+
+    with patch.object(
+        client, "get_json", return_value=[{"team": "Georgia", "rating": 28.5}]
+    ) as mock_get:
+        res = client.get_sp_ratings(season=2026)
+        assert res == [{"team": "Georgia", "rating": 28.5}]
+        mock_get.assert_called_once_with("/ratings/sp", {"year": 2026})
+
+    with patch.object(
+        client, "get_json", return_value=[{"season": 2026, "team": "Georgia"}]
+    ) as mock_get:
+        res = client.get_season_advanced_stats(season=2026)
+        assert res == [{"season": 2026, "team": "Georgia"}]
+        mock_get.assert_called_once_with("/stats/season/advanced", {"year": 2026})

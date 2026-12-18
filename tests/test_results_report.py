@@ -283,3 +283,45 @@ def test_inputs_changed_during_export_block_publication(tmp_path, monkeypatch):
     with pytest.raises(report.ReportError, match="changed"):
         report.generate_report(data_dir=tmp_path, season=2026, week=7, client=client)
     assert not list((tmp_path / "reports").iterdir())
+
+
+def test_postseason_report_without_week_filter_and_tbd_skipped(tmp_path):
+    run = forecast(tmp_path, "bowl", ids=(1,), created="2026-12-18T00:00:00Z", home=31, away=20)
+    preds = pd.read_csv(run / "predictions.csv")
+    preds["kickoff_utc"] = "2026-12-28 20:00 UTC"
+    preds.to_csv(run / "predictions.csv", index=False)
+    manifest = json.loads((run / "manifest.json").read_text())
+    manifest["outputs"][0]["sha256"] = report.digest(run / "predictions.csv")
+    (run / "manifest.json").write_text(json.dumps(manifest))
+
+    bowl_result = game(gid=1, completed=True, home=28, away=21)
+    bowl_result.update(
+        week=1,
+        seasonType="postseason",
+        startDate="2026-12-28T20:00:00Z",
+    )
+    tbd_future = {
+        "id": 999,
+        "season": 2026,
+        "week": 1,
+        "seasonType": "postseason",
+        "homeId": None,
+        "awayId": None,
+        "homeTeam": "TBD",
+        "awayTeam": "TBD",
+        "homeClassification": None,
+        "awayClassification": None,
+        "completed": False,
+        "startTimeTBD": True,
+    }
+    client = Mock()
+    client.get_json.return_value = [bowl_result, tbd_future]
+    output = report.generate_report(
+        data_dir=tmp_path, season=2026, week=None, season_type="postseason", client=client
+    )
+    client.get_json.assert_called_once_with(
+        "/games", {"year": 2026, "seasonType": "postseason", "classification": "fbs"}
+    )
+    summary = pd.read_csv(output / "summary.csv").set_index("group").loc["all"]
+    assert summary["games_scored"] == 1
+    assert summary["winner_accuracy"] == 1.0

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -11,31 +12,36 @@ import numpy as np
 import pandas as pd
 
 from .config import Paths
-from .dataset_workflow import discover_snapshots
+from .dataset_workflow import assemble_dataset, discover_snapshots
 from .exports import export_all
 from .ingestion.cfbd_batch import ingest_cfbd_batch
 from .ingestion.cfbd_client import CfbdClient
 from .power_ranking import PowerRankings, fit_power_rankings
 from .results_report import generate_report
-from .revisions import assemble_or_review
+from .revisions import ReviewRequired, assemble_or_review
 from .team_names import resolve_team_names
 from .upcoming import predict_upcoming
 
 
 @dataclass
 class SundayUpdateResult:
-    """Summary of the Sunday model evaluation and upcoming forecast generation."""
+    """Summary of the model evaluation, calibration, rankings, and forecast generation."""
 
     season: int
-    completed_week: int
-    upcoming_week: int
+    completed_week: int | None = None
+    upcoming_week: int | None = None
+    mode: str = "weekly"
+    completed_season_type: str = "regular"
+    upcoming_season_type: str | None = None
     evaluation: dict[str, Any] = field(default_factory=dict)
     calibration: dict[str, Any] = field(default_factory=dict)
     dataset_dir: Path = field(default_factory=Path)
-    forecast_dir: Path = field(default_factory=Path)
+    forecast_dir: Path | None = None
+    final_rankings_dir: Path | None = None
     report_dir: Path | None = None
     workbook_path: Path = field(default_factory=Path)
     rankings_count: int = 0
+    upcoming_predictions_count: int = 0
     top_teams: list[dict[str, Any]] = field(default_factory=list)
     conference_rankings: list[dict[str, Any]] = field(default_factory=list)
 
@@ -43,23 +49,41 @@ class SundayUpdateResult:
 def run_sunday_update(
     data_dir: Path | str,
     season: int,
-    completed_week: int,
-    upcoming_week: int,
+    completed_week: int | None = None,
+    upcoming_week: int | None = None,
     api_key: str | None = None,
     emit: Callable[[str], None] | None = None,
     client: CfbdClient | None = None,
     min_history_games: int = 3,
     offline: bool = False,
+    as_of: pd.Timestamp | str | None = None,
+    *,
+    mode: str = "weekly",
+    completed_season_type: str = "regular",
+    upcoming_season_type: str | None = None,
 ) -> SundayUpdateResult:
-    """Execute the full Sunday update cycle:
+    """Execute a weekly, final end-of-season, or postseason model update cycle.
 
-    1. Ingest completed week's scores & box stats and upcoming week's schedule (if API key provided and not offline)
-    2. Assemble and activate the verified dataset
-    3. Evaluate previous pregame forecasts against actual outcomes (Accuracy, MAE, Brier)
-    4. Calibrate model parameters (empirical HFA, residual error scale) and refit Power Rankings
-    5. Generate new upcoming forecasts for the next week using opponent-adjusted Power Rankings
-    6. Export formatted Excel workbook and activate processed pipeline data
+    Modes:
+    - 'weekly': Ingest completed week + upcoming week, evaluate, calibrate, and forecast next week.
+    - 'final': Finalize completed games (regular or postseason), evaluate, calibrate, save final
+      Power Rankings and workbook exports without requiring an upcoming week.
+    - 'postseason': Non-weekly bowl & CFP mode; ingests the full postseason slate (week=None),
+      evaluates completed games, updates Power Rankings, and forecasts all remaining bowl/CFP games.
     """
+    if mode not in ("weekly", "final", "postseason"):
+        raise ValueError("mode must be 'weekly', 'final', or 'postseason'")
+    if completed_season_type not in ("regular", "postseason"):
+        raise ValueError("completed_season_type must be 'regular' or 'postseason'")
+    if upcoming_season_type is not None and upcoming_season_type not in ("regular", "postseason"):
+        raise ValueError("upcoming_season_type must be 'regular' or 'postseason'")
+
+    eff_upcoming_type = (
+        upcoming_season_type
+        if upcoming_season_type is not None
+        else ("postseason" if mode == "postseason" else (None if mode == "final" else "regular"))
+    )
+
     data_path = Path(data_dir)
     paths = Paths(data_dir=data_path)
     paths.ensure()
@@ -68,36 +92,165 @@ def run_sunday_update(
     # 1. Ingestion & Dataset Assembly
     dataset_dir: Path | None = None
     lines_data: list[dict[str, Any]] | None = None
+    weather_data: list[dict[str, Any]] | None = None
+    talent_scores: dict[str | int, float] | None = None
+    returning_production: dict[str | int, float] | None = None
+    advanced_metrics: dict[str | int, dict[str, float]] | None = None
+
     if not offline and (api_key or client):
         if client is None:
             client = CfbdClient(api_key=api_key)  # type: ignore[arg-type]
         try:
-            logger(f"Ingesting completed Week {completed_week} results and box scores...")
-            ingest_cfbd_batch(
-                season=season,
-                season_type="regular",
-                week=completed_week,
-                data_dir=data_path,
-                client=client,
-            )
-            logger(f"Ingesting upcoming Week {upcoming_week} schedule...")
-            ingest_cfbd_batch(
-                season=season,
-                season_type="regular",
-                week=upcoming_week,
-                data_dir=data_path,
-                client=client,
-            )
-            try:
-                logger(f"Capturing betting market lines for Week {upcoming_week}...")
-                lines_data = client.get_lines(
-                    season=season, week=upcoming_week, season_type="regular"
+            ingested_postseason = False
+            if completed_season_type == "postseason" and completed_week is None:
+                logger(f"Ingesting postseason results and box scores for Season {season}...")
+                ingest_cfbd_batch(
+                    season=season,
+                    season_type="postseason",
+                    week=None,
+                    data_dir=data_path,
+                    client=client,
                 )
-            except Exception as line_err:
-                logger(f"Note: Betting market lines skipped: {line_err}")
+                ingested_postseason = True
+            elif completed_week is not None:
+                logger(
+                    f"Ingesting completed {completed_season_type} Week {completed_week} results and box scores..."
+                )
+                ingest_cfbd_batch(
+                    season=season,
+                    season_type=completed_season_type,
+                    week=completed_week,
+                    data_dir=data_path,
+                    client=client,
+                )
+
+            if eff_upcoming_type == "postseason":
+                if not ingested_postseason:
+                    logger(
+                        f"Ingesting postseason schedule and bowl/CFP box scores for Season {season}..."
+                    )
+                    ingest_cfbd_batch(
+                        season=season,
+                        season_type="postseason",
+                        week=None,
+                        data_dir=data_path,
+                        client=client,
+                    )
+                try:
+                    logger(f"Capturing postseason betting market lines for Season {season}...")
+                    lines_data = client.get_lines(
+                        season=season, week=None, season_type="postseason"
+                    )
+                except Exception as line_err:
+                    logger(f"Note: Betting market lines skipped: {line_err}")
+            elif mode == "weekly" and upcoming_week is not None:
+                logger(f"Ingesting upcoming Week {upcoming_week} schedule...")
+                ingest_cfbd_batch(
+                    season=season,
+                    season_type="regular",
+                    week=upcoming_week,
+                    data_dir=data_path,
+                    client=client,
+                )
+                try:
+                    logger(f"Capturing betting market lines for Week {upcoming_week}...")
+                    lines_data = client.get_lines(
+                        season=season, week=upcoming_week, season_type="regular"
+                    )
+                except Exception as line_err:
+                    logger(f"Note: Betting market lines skipped: {line_err}")
+
+            try:
+                logger(f"Capturing advanced efficiency stats for Season {season}...")
+                season_adv = client.get_season_advanced_stats(season=season)
+                if season_adv:
+                    from .ingestion.cfbd_bulk_advanced import parse_season_advanced_stats
+
+                    advanced_metrics = parse_season_advanced_stats(season_adv)
+                elif completed_week is not None:
+                    logger(f"Capturing game advanced stats for Week {completed_week}...")
+                    adv_stats = client.get_game_advanced_stats(
+                        season=season,
+                        week=completed_week,
+                        season_type=completed_season_type,
+                    )
+                    if adv_stats:
+                        from .ingestion.cfbd_bulk_advanced import (
+                            aggregate_bulk_advanced_metrics,
+                            normalize_bulk_advanced,
+                        )
+
+                        adv_df = normalize_bulk_advanced(adv_stats)
+                        advanced_metrics = aggregate_bulk_advanced_metrics(adv_df)
+            except Exception as adv_err:
+                logger(f"Note: Advanced efficiency stats skipped: {adv_err}")
+
+            if eff_upcoming_type == "postseason":
+                try:
+                    logger(f"Capturing postseason weather forecasts for Season {season}...")
+                    weather_data = client.get_weather(
+                        season=season, week=None, season_type="postseason"
+                    )
+                except Exception as w_err:
+                    logger(f"Note: Weather data skipped: {w_err}")
+            elif mode == "weekly" and upcoming_week is not None:
+                try:
+                    logger(f"Capturing weather forecasts for Week {upcoming_week}...")
+                    weather_data = client.get_weather(
+                        season=season, week=upcoming_week, season_type="regular"
+                    )
+                except Exception as w_err:
+                    logger(f"Note: Weather data skipped: {w_err}")
+
+            try:
+                logger("Capturing team talent composite rankings...")
+                talent_data = client.get_talent(season=season)
+                if talent_data:
+                    talent_scores = {
+                        row["team"]: float(row["talent"])
+                        for row in talent_data
+                        if isinstance(row, dict)
+                        and "team" in row
+                        and "talent" in row
+                        and row["talent"] is not None
+                    }
+            except Exception as t_err:
+                logger(f"Note: Talent data skipped: {t_err}")
+
+            try:
+                logger("Capturing returning production metrics...")
+                ret_data = client.get_returning_production(season=season)
+                if ret_data:
+                    returning_production = {
+                        row["team"]: float(row["percentPPA"])
+                        for row in ret_data
+                        if isinstance(row, dict)
+                        and "team" in row
+                        and "percentPPA" in row
+                        and row["percentPPA"] is not None
+                    }
+            except Exception as r_err:
+                logger(f"Note: Returning production skipped: {r_err}")
+
             logger("Assembling verified dataset snapshots...")
             snapshots = discover_snapshots(data_path)
-            dataset_dir = assemble_or_review(snapshots, data_path)
+            try:
+                dataset_dir = assemble_or_review(snapshots, data_path)
+            except ReviewRequired as rev_err:
+                plan = rev_err.plan
+                decisions = {}
+                for game_id, candidates in plan["conflicts"].items():
+                    latest_candidate = max(candidates, key=lambda c: c["captured_at"])
+                    decisions[game_id] = latest_candidate["run_id"]
+                logger(
+                    f"Resolved {len(decisions)} snapshot revision conflicts using latest verified captures..."
+                )
+                dataset_dir = assemble_dataset(
+                    snapshots,
+                    data_path,
+                    revision_decisions=decisions,
+                    review_token=plan["token"],
+                )
         except Exception as exc:
             logger(f"⚠️ Live ingestion failed: {exc}")
             datasets_dir = data_path / "datasets"
@@ -144,53 +297,142 @@ def run_sunday_update(
     games_dst.write_bytes(games_src.read_bytes())
     stats_dst.write_bytes(stats_src.read_bytes())
 
+    # Sync enrichment files (talent, returning production, advanced metrics)
+    if talent_scores:
+        try:
+            (paths.processed_dir / "team_talent.json").write_text(
+                json.dumps(talent_scores, indent=2), encoding="utf-8"
+            )
+            if dataset_dir:
+                (dataset_dir / "team_talent.json").write_text(
+                    json.dumps(talent_scores, indent=2), encoding="utf-8"
+                )
+        except Exception:
+            pass
+    elif dataset_dir and (dataset_dir / "team_talent.json").is_file():
+        try:
+            talent_scores = json.loads(
+                (dataset_dir / "team_talent.json").read_text(encoding="utf-8")
+            )
+            (paths.processed_dir / "team_talent.json").write_text(
+                json.dumps(talent_scores, indent=2), encoding="utf-8"
+            )
+        except Exception:
+            pass
+
+    if returning_production:
+        try:
+            (paths.processed_dir / "returning_production.json").write_text(
+                json.dumps(returning_production, indent=2), encoding="utf-8"
+            )
+            if dataset_dir:
+                (dataset_dir / "returning_production.json").write_text(
+                    json.dumps(returning_production, indent=2), encoding="utf-8"
+                )
+        except Exception:
+            pass
+    elif dataset_dir and (dataset_dir / "returning_production.json").is_file():
+        try:
+            returning_production = json.loads(
+                (dataset_dir / "returning_production.json").read_text(encoding="utf-8")
+            )
+            (paths.processed_dir / "returning_production.json").write_text(
+                json.dumps(returning_production, indent=2), encoding="utf-8"
+            )
+        except Exception:
+            pass
+
+    if advanced_metrics:
+        try:
+            (paths.processed_dir / "advanced_metrics.json").write_text(
+                json.dumps(advanced_metrics, indent=2), encoding="utf-8"
+            )
+            if dataset_dir:
+                (dataset_dir / "advanced_metrics.json").write_text(
+                    json.dumps(advanced_metrics, indent=2), encoding="utf-8"
+                )
+        except Exception:
+            pass
+    elif dataset_dir and (dataset_dir / "advanced_metrics.json").is_file():
+        try:
+            advanced_metrics = json.loads(
+                (dataset_dir / "advanced_metrics.json").read_text(encoding="utf-8")
+            )
+            (paths.processed_dir / "advanced_metrics.json").write_text(
+                json.dumps(advanced_metrics, indent=2), encoding="utf-8"
+            )
+        except Exception:
+            pass
+
     games_df = pd.read_csv(games_dst)
     stats_df = pd.read_csv(stats_dst)
     team_names = resolve_team_names(data_path)
 
-    # 2. Evaluate Completed Week Predictions vs Actual Results
-    logger(f"Evaluating model predictions vs actual results for Week {completed_week}...")
+    # 2. Evaluate Completed Games vs Actual Results
+    eval_season_type = (
+        "postseason"
+        if (
+            completed_season_type == "postseason"
+            or (mode == "postseason" and completed_week is None)
+        )
+        else "regular"
+    )
+    eval_week = completed_week
     report_dir = None
     eval_summary: dict[str, Any] = {}
 
-    if client is not None:
-        try:
-            report_dir = generate_report(
-                data_dir=data_path,
-                season=season,
-                week=completed_week,
-                season_type="regular",
-                client=client,
-            )
-            summary_csv = report_dir / "summary.csv"
-            if summary_csv.is_file():
-                summary_df = pd.read_csv(summary_csv)
-                all_row = summary_df[summary_df["group"] == "all"]
-                if not all_row.empty:
-                    row_data = all_row.iloc[0]
-                    eval_summary = {
-                        "games_in_scope": int(
-                            row_data.get("games_scored", row_data.get("games", 0))
-                        ),
-                        "scored": int(row_data.get("games_scored", row_data.get("scored", 0))),
-                        "winner_accuracy": float(row_data.get("winner_accuracy", 0.0) or 0.0),
-                        "margin_mae": float(row_data.get("margin_mae", 0.0) or 0.0),
-                        "total_mae": float(row_data.get("total_mae", 0.0) or 0.0),
-                        "brier_score": float(row_data.get("brier_score", 0.0) or 0.0),
-                    }
-        except Exception as exc:
-            logger(f"Live results report note: {exc}")
+    if eval_week is not None or eval_season_type == "postseason":
+        scope_label = (
+            f"Week {eval_week}" if eval_week is not None else f"Season {season} Postseason"
+        )
+        logger(f"Evaluating model predictions vs actual results for {scope_label}...")
 
-    # Fallback / Local evaluation if live report wasn't generated
-    if not eval_summary:
-        eval_summary = _evaluate_local_week(data_path, games_df, completed_week)
+        if client is not None:
+            try:
+                report_dir = generate_report(
+                    data_dir=data_path,
+                    season=season,
+                    week=eval_week,
+                    season_type=eval_season_type,
+                    client=client,
+                )
+                summary_csv = report_dir / "summary.csv"
+                if summary_csv.is_file():
+                    summary_df = pd.read_csv(summary_csv)
+                    all_row = summary_df[summary_df["group"] == "all"]
+                    if not all_row.empty:
+                        row_data = all_row.iloc[0]
+                        eval_summary = {
+                            "games_in_scope": int(
+                                row_data.get("games_scored", row_data.get("games", 0))
+                            ),
+                            "scored": int(row_data.get("games_scored", row_data.get("scored", 0))),
+                            "winner_accuracy": float(row_data.get("winner_accuracy", 0.0) or 0.0),
+                            "margin_mae": float(row_data.get("margin_mae", 0.0) or 0.0),
+                            "total_mae": float(row_data.get("total_mae", 0.0) or 0.0),
+                            "brier_score": float(row_data.get("brier_score", 0.0) or 0.0),
+                        }
+            except Exception as exc:
+                logger(f"Live results report note: {exc}")
+
+        # Fallback / Local evaluation if live report wasn't generated
+        if not eval_summary:
+            eval_summary = _evaluate_local_week(
+                data_path,
+                games_df,
+                week=eval_week,
+                season=season,
+                season_type=eval_season_type,
+            )
 
     # 3. Model Calibration Based on Actual Results
     logger("Calibrating model parameters and updating Power Rankings...")
     calibration = _calibrate_model(games_df, eval_summary)
 
-    # Fit updated Power Rankings incorporating all completed games through completed_week
+    # Fit updated Power Rankings incorporating all completed games
+    from .dataset_workflow import _run_id, _sha256, _utc, _write_json
     from .team_names import resolve_team_conferences
+    from .upcoming import _as_of
 
     team_confs = resolve_team_conferences(data_path)
     completed_games = games_df[games_df["completed"].astype(bool)].copy()
@@ -200,23 +442,107 @@ def run_sunday_update(
         team_names=team_names,
         team_conferences=team_confs,
         home_advantage=calibration["calibrated_hfa"],
+        margin_std=calibration["margin_std"],
+        talent_scores=talent_scores,
+        returning_production=returning_production,
+        advanced_metrics=advanced_metrics,
     )
     rankings_df = rankings.to_dataframe()
     conf_df = rankings.conference_rankings()
 
-    # 4. Generate Upcoming Slate Predictions using Power Rankings
-    logger(f"Generating opponent-adjusted Power Rankings forecasts for Week {upcoming_week}...")
-    forecast_dir = predict_upcoming(
-        dataset_dir=dataset_dir,
-        data_dir=data_path,
-        min_history_games=min_history_games,
-        model="power_rankings",
-        lines_data=lines_data,
+    # Persist rankings CSV to processed/ and a verified rankings run directory
+    rankings_df.to_csv(paths.processed_dir / "power_rankings.csv", index=False)
+    ds_manifest_path = dataset_dir / "manifest.json"
+    dataset_id = dataset_dir.name
+    if ds_manifest_path.is_file():
+        try:
+            dataset_id = json.loads(ds_manifest_path.read_text(encoding="utf-8")).get(
+                "dataset_id", dataset_dir.name
+            )
+        except (OSError, ValueError):
+            pass
+    final_rankings_dir = data_path / "runs" / dataset_id / ("rankings_" + _run_id())
+    final_rankings_dir.mkdir(parents=True, exist_ok=True)
+    rankings_df.to_csv(final_rankings_dir / "power_rankings.csv", index=False)
+    if not conf_df.empty:
+        conf_df.to_csv(final_rankings_dir / "conference_rankings.csv", index=False)
+    _write_json(
+        final_rankings_dir / "manifest.json",
+        {
+            "kind": "power_rankings",
+            "status": "ready",
+            "mode": mode,
+            "season": season,
+            "created_at_utc": _utc(),
+            "dataset_id": dataset_id,
+            "calibration": calibration,
+            "rankings_count": len(rankings_df),
+            "outputs": [
+                {
+                    "file": "power_rankings.csv",
+                    "sha256": _sha256(final_rankings_dir / "power_rankings.csv"),
+                }
+            ],
+        },
     )
+
+    # 4. Generate Upcoming Slate Predictions using Power Rankings (if upcoming games exist)
+    moment = _as_of(as_of)
+    game_dates = pd.to_datetime(games_df["game_date"], utc=True)
+    has_forecastable_upcoming = bool(
+        (~games_df["completed"].astype(bool) & (game_dates > moment)).any()
+    )
+
+    forecast_dir: Path | None = None
+    if has_forecastable_upcoming or (mode == "weekly" and upcoming_week is not None):
+        slate_label = (
+            "Postseason (Bowls & CFP)"
+            if eff_upcoming_type == "postseason" or mode == "postseason"
+            else (f"Week {upcoming_week}" if upcoming_week is not None else "Upcoming Slate")
+        )
+        logger(f"Generating opponent-adjusted Power Rankings forecasts for {slate_label}...")
+        forecast_dir = predict_upcoming(
+            dataset_dir=dataset_dir,
+            data_dir=data_path,
+            as_of=as_of,
+            min_history_games=min_history_games,
+            model="power_rankings",
+            lines_data=lines_data,
+            talent_scores=talent_scores,
+            returning_production=returning_production,
+            advanced_metrics=advanced_metrics,
+            weather_data=weather_data,
+            home_advantage=calibration["calibrated_hfa"],
+            margin_std=calibration["margin_std"],
+        )
+        predictions_df = pd.read_csv(forecast_dir / "predictions.csv")
+    else:
+        logger(
+            "No remaining unplayed games to forecast; publishing final Power Rankings and exports."
+        )
+        predictions_df = pd.DataFrame(
+            columns=[
+                "game_id",
+                "season_type",
+                "game_notes",
+                "kickoff_utc",
+                "matchup",
+                "home_team_id",
+                "away_team_id",
+                "home_team",
+                "away_team",
+                "neutral_site",
+                "home_expected_points",
+                "away_expected_points",
+                "projected_spread_home",
+                "projected_total",
+                "home_win_probability",
+                "confidence_tier",
+            ]
+        )
 
     # 5. Export Updated Workbook Package
     logger("Exporting updated Excel workbook and summary outputs...")
-    predictions_df = pd.read_csv(forecast_dir / "predictions.csv")
     historical_df = completed_games.copy()
     performance_df = pd.DataFrame([eval_summary]) if eval_summary else pd.DataFrame()
 
@@ -230,24 +556,43 @@ def run_sunday_update(
         team_names=team_names,
     )
 
-    top_teams = rankings_df.head(10)[["rank", "team_name", "power_rating", "tier"]].to_dict(
-        orient="records"
-    )
+    top_cols = [
+        c
+        for c in [
+            "rank",
+            "movement",
+            "previous_rank",
+            "rank_change",
+            "team_name",
+            "power_rating",
+            "tier",
+        ]
+        if c in rankings_df.columns
+    ]
+    top_teams = rankings_df.head(10)[top_cols].to_dict(orient="records")
     conf_records = conf_df.to_dict(orient="records") if not conf_df.empty else []
 
-    logger(f"Sunday update complete! New forecasts published to {forecast_dir.name}")
+    if forecast_dir is not None:
+        logger(f"Update complete! New forecasts published to {forecast_dir.name}")
+    else:
+        logger(f"Final update complete! Power rankings published to {final_rankings_dir.name}")
 
     return SundayUpdateResult(
         season=season,
         completed_week=completed_week,
         upcoming_week=upcoming_week,
+        mode=mode,
+        completed_season_type=completed_season_type,
+        upcoming_season_type=eff_upcoming_type,
         evaluation=eval_summary,
         calibration=calibration,
         dataset_dir=dataset_dir,
         forecast_dir=forecast_dir,
+        final_rankings_dir=final_rankings_dir,
         report_dir=report_dir,
         workbook_path=paths.workbook_xlsx,
         rankings_count=len(rankings_df),
+        upcoming_predictions_count=len(predictions_df),
         top_teams=top_teams,
         conference_rankings=conf_records,
     )
@@ -286,9 +631,23 @@ def _calibrate_model(games_df: pd.DataFrame, eval_summary: dict[str, Any]) -> di
     }
 
 
-def _evaluate_local_week(data_dir: Path, games_df: pd.DataFrame, week: int) -> dict[str, Any]:
-    """Find local candidate predictions for week and evaluate against completed scores."""
-    week_games = games_df[(games_df["week"] == week) & games_df["completed"].astype(bool)]
+def _evaluate_local_week(
+    data_dir: Path,
+    games_df: pd.DataFrame,
+    week: int | None = None,
+    *,
+    season: int | None = None,
+    season_type: str | None = None,
+) -> dict[str, Any]:
+    """Find local candidate predictions for week/postseason scope and evaluate against completed scores."""
+    mask = games_df["completed"].astype(bool)
+    if season is not None and "season" in games_df.columns:
+        mask = mask & (games_df["season"] == season)
+    if season_type is not None and "season_type" in games_df.columns:
+        mask = mask & (games_df["season_type"].astype(str).str.lower() == season_type.lower())
+    if week is not None:
+        mask = mask & (games_df["week"] == week)
+    week_games = games_df[mask]
     if week_games.empty:
         return {}
 

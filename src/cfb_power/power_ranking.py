@@ -27,6 +27,9 @@ class TeamPowerProfile:
     team_id: str | int
     team_name: str | None = None
     rank: int = 0
+    previous_rank: int | None = None
+    rank_change: int | None = None
+    is_new: bool = False
     tier: str = "Average"
     power_rating: float = 0.0
     offensive_rating: float = 0.0
@@ -64,6 +67,52 @@ class TeamPowerProfile:
     explosiveness: float = 0.0
     havoc_rate: float = 0.0
 
+    # Roster talent & trench efficiency metrics
+    talent_score: float = 0.0
+    returning_production: float = 0.0
+    stuff_rate: float = 0.0
+    def_stuff_rate: float = 0.0
+    line_yards: float = 0.0
+    power_success: float = 0.0
+    standard_downs_sr: float = 0.0
+    passing_downs_sr: float = 0.0
+    standard_downs_sr_allowed: float = 0.0
+    passing_downs_sr_allowed: float = 0.0
+
+    def __post_init__(self) -> None:
+        if (
+            self.rank_change is None
+            and self.previous_rank is not None
+            and self.previous_rank > 0
+            and self.rank > 0
+        ):
+            self.rank_change = self.previous_rank - self.rank
+
+    @property
+    def movement(self) -> str:
+        """Display indicator of rank movement since last week (e.g. '▲ 2', '▼ 3', '—', 'NEW')."""
+        if self.is_new:
+            return "NEW"
+        if self.rank_change is not None:
+            if self.rank_change > 0:
+                return f"▲ {self.rank_change}"
+            if self.rank_change < 0:
+                return f"▼ {abs(self.rank_change)}"
+            return "—"
+        if self.previous_rank is not None and self.previous_rank > 0 and self.rank > 0:
+            diff = self.previous_rank - self.rank
+            if diff > 0:
+                return f"▲ {diff}"
+            if diff < 0:
+                return f"▼ {abs(diff)}"
+            return "—"
+        return "—"
+
+    @property
+    def movement_indicator(self) -> str:
+        """Alias for movement property."""
+        return self.movement
+
     @property
     def record(self) -> str:
         if self.ties > 0:
@@ -81,6 +130,9 @@ class TeamPowerProfile:
     def to_dict(self) -> dict[str, Any]:
         return {
             "rank": self.rank,
+            "movement": self.movement,
+            "previous_rank": self.previous_rank,
+            "rank_change": self.rank_change if self.rank_change is not None else 0,
             "team_id": self.team_id,
             "team_name": self.display_name,
             "conference": self.conference,
@@ -110,6 +162,16 @@ class TeamPowerProfile:
             "ppa_per_play_allowed": round(self.ppa_per_play_allowed, 3),
             "explosiveness": round(self.explosiveness, 3),
             "havoc_rate": round(self.havoc_rate, 3),
+            "talent_score": round(self.talent_score, 1),
+            "returning_production": round(self.returning_production, 3),
+            "stuff_rate": round(self.stuff_rate, 3),
+            "def_stuff_rate": round(self.def_stuff_rate, 3),
+            "line_yards": round(self.line_yards, 2),
+            "power_success": round(self.power_success, 3),
+            "standard_downs_sr": round(self.standard_downs_sr, 3),
+            "passing_downs_sr": round(self.passing_downs_sr, 3),
+            "standard_downs_sr_allowed": round(self.standard_downs_sr_allowed, 3),
+            "passing_downs_sr_allowed": round(self.passing_downs_sr_allowed, 3),
         }
 
 
@@ -133,6 +195,9 @@ class MatchupComparison:
     team_b_score_high: float
     confidence_tier: str
     edge_summary: list[str] = field(default_factory=list)
+    trench_edge_a: float = 0.0
+    trench_edge_b: float = 0.0
+    weather_advisory: str | None = None
     stat_comparison: pd.DataFrame = field(default_factory=pd.DataFrame)
 
     @property
@@ -234,6 +299,7 @@ class PowerRankings:
         roster_adjustments: dict[str | int, float] | None = None,
         team_a_adj: float = 0.0,
         team_b_adj: float = 0.0,
+        weather: dict[str, Any] | None = None,
     ) -> MatchupComparison:
         """Compare any two teams and forecast score, spread, and statistical edges."""
         team_a = self.get_team(team_a_id)
@@ -260,6 +326,29 @@ class PowerRankings:
             team_b.team_id, (roster_adjustments or {}).get(str(team_b.team_id), 0.0)
         )
 
+        # Environmental & weather adjustments
+        weather_advisory = None
+        weather_pts_adj = 0.0
+        if weather:
+            indoors = bool(weather.get("gameIndoors") or weather.get("game_indoors"))
+            wind = (
+                weather.get("windSpeed")
+                if weather.get("windSpeed") is not None
+                else weather.get("wind_speed")
+            )
+            cond = str(weather.get("weatherCondition") or weather.get("weather_condition") or "")
+
+            if indoors:
+                weather_pts_adj += 1.0  # +2.0 total points in controlled dome
+            elif wind is not None and float(wind) >= 15.0:
+                w_val = float(wind)
+                w_penalty = min(6.0, (w_val - 15.0) * 0.3)
+                weather_pts_adj -= w_penalty / 2.0
+                weather_advisory = f"High wind ({w_val:.0f} mph) projected to suppress game total by {w_penalty:.1f} pts"
+            elif any(w_word in cond.lower() for w_word in ("rain", "snow", "shower")):
+                weather_pts_adj -= 1.2
+                weather_advisory = f"{cond} projected to slow tempo and suppress total by 2.4 pts"
+
         # Expected scores: League baseline + team offense - opponent defense + HFA/adjustments
         exp_a = max(
             3.0,
@@ -268,7 +357,8 @@ class PowerRankings:
                 + team_a.offensive_rating
                 - team_b.defensive_rating
                 + (hfa_a - hfa_b) / 2.0
-                + adj_a,
+                + adj_a
+                + weather_pts_adj,
                 1,
             ),
         )
@@ -279,7 +369,8 @@ class PowerRankings:
                 + team_b.offensive_rating
                 - team_a.defensive_rating
                 + (hfa_b - hfa_a) / 2.0
-                + adj_b,
+                + adj_b
+                + weather_pts_adj,
                 1,
             ),
         )
@@ -364,12 +455,39 @@ class PowerRankings:
                 f"Disruptive Havoc: {team_b.display_name} defense generates {team_b.havoc_rate:.1%} havoc"
             )
 
+        # Trench & situational edges
+        trench_edge_a = round(team_a.line_yards - (team_b.def_stuff_rate * 5.0), 2)
+        trench_edge_b = round(team_b.line_yards - (team_a.def_stuff_rate * 5.0), 2)
+        if team_a.def_stuff_rate >= 0.25 and (team_b.line_yards == 0.0 or team_b.line_yards <= 2.6):
+            edges.append(
+                f"Trench Advantage: {team_a.display_name} front ({team_a.def_stuff_rate:.1%} stuff rate) vs {team_b.display_name} offensive line ({team_b.line_yards:.2f} line yds)"
+            )
+        elif team_b.def_stuff_rate >= 0.25 and (
+            team_a.line_yards == 0.0 or team_a.line_yards <= 2.6
+        ):
+            edges.append(
+                f"Trench Advantage: {team_b.display_name} front ({team_b.def_stuff_rate:.1%} stuff rate) vs {team_a.display_name} offensive line ({team_a.line_yards:.2f} line yds)"
+            )
+
+        if team_a.passing_downs_sr > 0 and team_b.passing_downs_sr_allowed > 0:
+            if team_a.passing_downs_sr > team_b.passing_downs_sr_allowed + 0.08:
+                edges.append(
+                    f"Passing Downs Edge: {team_a.display_name} converts {team_a.passing_downs_sr:.1%} on passing downs vs {team_b.display_name} defense ({team_b.passing_downs_sr_allowed:.1%})"
+                )
+            elif team_b.passing_downs_sr > team_a.passing_downs_sr_allowed + 0.08:
+                edges.append(
+                    f"Passing Downs Edge: {team_b.display_name} converts {team_b.passing_downs_sr:.1%} on passing downs vs {team_a.display_name} defense ({team_a.passing_downs_sr_allowed:.1%})"
+                )
+
+        if weather_advisory:
+            edges.append(f"Environment: {weather_advisory}")
+
         # Build side-by-side comparison table
         rows: list[dict[str, Any]] = [
             {
                 "Metric": "Power Rank",
-                team_a.display_name: f"#{team_a.rank}",
-                team_b.display_name: f"#{team_b.rank}",
+                team_a.display_name: f"#{team_a.rank} ({team_a.movement})",
+                team_b.display_name: f"#{team_b.rank} ({team_b.movement})",
             },
             {
                 "Metric": "Conference",
@@ -391,67 +509,81 @@ class PowerRankings:
                 team_a.display_name: team_a.record,
                 team_b.display_name: team_b.record,
             },
-            {
-                "Metric": "Offensive Rating",
-                team_a.display_name: f"{team_a.offensive_rating:+.1f}",
-                team_b.display_name: f"{team_b.offensive_rating:+.1f}",
-            },
-            {
-                "Metric": "Defensive Rating",
-                team_a.display_name: f"{team_a.defensive_rating:+.1f}",
-                team_b.display_name: f"{team_b.defensive_rating:+.1f}",
-            },
-            {
-                "Metric": "Strength of Schedule",
-                team_a.display_name: f"{team_a.strength_of_schedule:+.1f}",
-                team_b.display_name: f"{team_b.strength_of_schedule:+.1f}",
-            },
-            {
-                "Metric": "Recent Form Rating",
-                team_a.display_name: f"{team_a.recent_form_rating:+.1f}",
-                team_b.display_name: f"{team_b.recent_form_rating:+.1f}",
-            },
-            {
-                "Metric": "Yards / Play (Off / Def)",
-                team_a.display_name: f"{team_a.yards_per_play:.2f} / {team_a.yards_per_play_allowed:.2f}",
-                team_b.display_name: f"{team_b.yards_per_play:.2f} / {team_b.yards_per_play_allowed:.2f}",
-            },
-            {
-                "Metric": "Pass Yds / Play",
-                team_a.display_name: f"{team_a.passing_yards_per_play:.2f}",
-                team_b.display_name: f"{team_b.passing_yards_per_play:.2f}",
-            },
-            {
-                "Metric": "Rush Yds / Play",
-                team_a.display_name: f"{team_a.rushing_yards_per_play:.2f}",
-                team_b.display_name: f"{team_b.rushing_yards_per_play:.2f}",
-            },
-            {
-                "Metric": "3rd Down % (Off / Def)",
-                team_a.display_name: f"{team_a.third_down_rate:.1%} / {team_a.third_down_rate_allowed:.1%}",
-                team_b.display_name: f"{team_b.third_down_rate:.1%} / {team_b.third_down_rate_allowed:.1%}",
-            },
-            {
-                "Metric": "Red Zone TD % (Off / Def)",
-                team_a.display_name: f"{team_a.red_zone_td_rate:.1%} / {team_a.red_zone_td_rate_allowed:.1%}",
-                team_b.display_name: f"{team_b.red_zone_td_rate:.1%} / {team_b.red_zone_td_rate_allowed:.1%}",
-            },
-            {
-                "Metric": "Turnover Margin / Game",
-                team_a.display_name: f"{team_a.turnover_margin_pg:+.2f}",
-                team_b.display_name: f"{team_b.turnover_margin_pg:+.2f}",
-            },
-            {
-                "Metric": "Penalties / Penalty Yds",
-                team_a.display_name: f"{team_a.penalties_pg:.1f} / {team_a.penalty_yards_pg:.0f} yds",
-                team_b.display_name: f"{team_b.penalties_pg:.1f} / {team_b.penalty_yards_pg:.0f} yds",
-            },
-            {
-                "Metric": "Time of Possession",
-                team_a.display_name: f"{int(team_a.time_of_possession_sec // 60)}:{int(team_a.time_of_possession_sec % 60):02d}",
-                team_b.display_name: f"{int(team_b.time_of_possession_sec // 60)}:{int(team_b.time_of_possession_sec % 60):02d}",
-            },
         ]
+
+        if team_a.talent_score > 0 or team_b.talent_score > 0:
+            rows.append(
+                {
+                    "Metric": "Roster Talent Composite",
+                    team_a.display_name: f"{team_a.talent_score:.1f}",
+                    team_b.display_name: f"{team_b.talent_score:.1f}",
+                }
+            )
+
+        rows.extend(
+            [
+                {
+                    "Metric": "Offensive Rating",
+                    team_a.display_name: f"{team_a.offensive_rating:+.1f}",
+                    team_b.display_name: f"{team_b.offensive_rating:+.1f}",
+                },
+                {
+                    "Metric": "Defensive Rating",
+                    team_a.display_name: f"{team_a.defensive_rating:+.1f}",
+                    team_b.display_name: f"{team_b.defensive_rating:+.1f}",
+                },
+                {
+                    "Metric": "Strength of Schedule",
+                    team_a.display_name: f"{team_a.strength_of_schedule:+.1f}",
+                    team_b.display_name: f"{team_b.strength_of_schedule:+.1f}",
+                },
+                {
+                    "Metric": "Recent Form Rating",
+                    team_a.display_name: f"{team_a.recent_form_rating:+.1f}",
+                    team_b.display_name: f"{team_b.recent_form_rating:+.1f}",
+                },
+                {
+                    "Metric": "Yards / Play (Off / Def)",
+                    team_a.display_name: f"{team_a.yards_per_play:.2f} / {team_a.yards_per_play_allowed:.2f}",
+                    team_b.display_name: f"{team_b.yards_per_play:.2f} / {team_b.yards_per_play_allowed:.2f}",
+                },
+                {
+                    "Metric": "Pass Yds / Play",
+                    team_a.display_name: f"{team_a.passing_yards_per_play:.2f}",
+                    team_b.display_name: f"{team_b.passing_yards_per_play:.2f}",
+                },
+                {
+                    "Metric": "Rush Yds / Play",
+                    team_a.display_name: f"{team_a.rushing_yards_per_play:.2f}",
+                    team_b.display_name: f"{team_b.rushing_yards_per_play:.2f}",
+                },
+                {
+                    "Metric": "3rd Down % (Off / Def)",
+                    team_a.display_name: f"{team_a.third_down_rate:.1%} / {team_a.third_down_rate_allowed:.1%}",
+                    team_b.display_name: f"{team_b.third_down_rate:.1%} / {team_b.third_down_rate_allowed:.1%}",
+                },
+                {
+                    "Metric": "Red Zone TD % (Off / Def)",
+                    team_a.display_name: f"{team_a.red_zone_td_rate:.1%} / {team_a.red_zone_td_rate_allowed:.1%}",
+                    team_b.display_name: f"{team_b.red_zone_td_rate:.1%} / {team_b.red_zone_td_rate_allowed:.1%}",
+                },
+                {
+                    "Metric": "Turnover Margin / Game",
+                    team_a.display_name: f"{team_a.turnover_margin_pg:+.2f}",
+                    team_b.display_name: f"{team_b.turnover_margin_pg:+.2f}",
+                },
+                {
+                    "Metric": "Penalties / Penalty Yds",
+                    team_a.display_name: f"{team_a.penalties_pg:.1f} / {team_a.penalty_yards_pg:.0f} yds",
+                    team_b.display_name: f"{team_b.penalties_pg:.1f} / {team_b.penalty_yards_pg:.0f} yds",
+                },
+                {
+                    "Metric": "Time of Possession",
+                    team_a.display_name: f"{int(team_a.time_of_possession_sec // 60)}:{int(team_a.time_of_possession_sec % 60):02d}",
+                    team_b.display_name: f"{int(team_b.time_of_possession_sec // 60)}:{int(team_b.time_of_possession_sec % 60):02d}",
+                },
+            ]
+        )
 
         # Add advanced efficiency rows if metrics are available
         if (
@@ -485,6 +617,27 @@ class PowerRankings:
                 ]
             )
 
+        if (
+            team_a.line_yards > 0
+            or team_b.line_yards > 0
+            or team_a.def_stuff_rate > 0
+            or team_b.def_stuff_rate > 0
+        ):
+            rows.extend(
+                [
+                    {
+                        "Metric": "Line Yards / Defensive Stuff Rate",
+                        team_a.display_name: f"{team_a.line_yards:.2f} yds / {team_a.def_stuff_rate:.1%}",
+                        team_b.display_name: f"{team_b.line_yards:.2f} yds / {team_b.def_stuff_rate:.1%}",
+                    },
+                    {
+                        "Metric": "Power Success Rate",
+                        team_a.display_name: f"{team_a.power_success:.1%}",
+                        team_b.display_name: f"{team_b.power_success:.1%}",
+                    },
+                ]
+            )
+
         stat_table = pd.DataFrame(rows)
 
         return MatchupComparison(
@@ -505,6 +658,9 @@ class PowerRankings:
             confidence_tier=confidence_tier,
             edge_summary=edges,
             stat_comparison=stat_table,
+            trench_edge_a=trench_edge_a,
+            trench_edge_b=trench_edge_b,
+            weather_advisory=weather_advisory,
         )
 
     def predict_slate(
@@ -578,6 +734,213 @@ class PowerRankings:
                 result_df[col] = np.nan
         return result_df[PREDICTION_COLUMNS]
 
+    def matchup_matrix(
+        self,
+        team_ids: list[str | int],
+        neutral_site: bool = True,
+        roster_adjustments: dict[str | int, float] | None = None,
+    ) -> pd.DataFrame:
+        """Compute pairwise projected margins and win probabilities for postseason analysis."""
+        profiles = [self.get_team(tid, allow_fallback=False) for tid in team_ids]
+        rows: list[dict[str, Any]] = []
+        for team_a in profiles:
+            for team_b in profiles:
+                if team_a.team_id == team_b.team_id:
+                    rows.append(
+                        {
+                            "team_a_id": team_a.team_id,
+                            "team_a": team_a.display_name,
+                            "team_b_id": team_b.team_id,
+                            "team_b": team_b.display_name,
+                            "projected_spread": 0.0,
+                            "projected_total": 0.0,
+                            "win_probability": 0.5,
+                        }
+                    )
+                    continue
+                comp = self.compare_teams(
+                    team_a.team_id,
+                    team_b.team_id,
+                    neutral_site=neutral_site,
+                    home_team=None if neutral_site else team_a.team_id,
+                    roster_adjustments=roster_adjustments,
+                )
+                rows.append(
+                    {
+                        "team_a_id": team_a.team_id,
+                        "team_a": team_a.display_name,
+                        "team_b_id": team_b.team_id,
+                        "team_b": team_b.display_name,
+                        "projected_spread": comp.projected_spread,
+                        "projected_total": comp.projected_total,
+                        "win_probability": round(comp.team_a_win_probability, 4),
+                    }
+                )
+        return pd.DataFrame(rows)
+
+    def simulate_bracket(
+        self,
+        seeds: list[str | int],
+        first_round_home: bool = True,
+        roster_adjustments: dict[str | int, float] | None = None,
+    ) -> pd.DataFrame:
+        """Analytically compute round-by-round advancement probabilities for a 4, 8, 12, or 16-team bracket."""
+        n_teams = len(seeds)
+        if n_teams not in (4, 8, 12, 16):
+            raise ValueError("Bracket simulation supports 4, 8, 12, or 16 seeded teams.")
+        profiles = [self.get_team(tid, allow_fallback=False) for tid in seeds]
+        if len({p.team_id for p in profiles}) != n_teams:
+            raise ValueError("Bracket seeds must contain unique teams.")
+
+        prob_cache: dict[tuple[str | int, str | int, bool], float] = {}
+
+        def _win_prob(team_a_id: str | int, team_b_id: str | int, a_is_home: bool) -> float:
+            key = (team_a_id, team_b_id, a_is_home)
+            if key not in prob_cache:
+                comp = self.compare_teams(
+                    team_a_id,
+                    team_b_id,
+                    neutral_site=not a_is_home,
+                    home_team=team_a_id if a_is_home else None,
+                    roster_adjustments=roster_adjustments,
+                )
+                prob_cache[key] = comp.team_a_win_probability
+            return prob_cache[key]
+
+        def _play_match(
+            dist_a: dict[int, float], dist_b: dict[int, float], first_is_home: bool = False
+        ) -> dict[int, float]:
+            winner_dist: dict[int, float] = {}
+            for idx_a, p_a in dist_a.items():
+                for idx_b, p_b in dist_b.items():
+                    pair_p = p_a * p_b
+                    if pair_p == 0.0:
+                        continue
+                    win_a = _win_prob(
+                        profiles[idx_a].team_id, profiles[idx_b].team_id, first_is_home
+                    )
+                    winner_dist[idx_a] = winner_dist.get(idx_a, 0.0) + pair_p * win_a
+                    winner_dist[idx_b] = winner_dist.get(idx_b, 0.0) + pair_p * (1.0 - win_a)
+            return winner_dist
+
+        round_probs: dict[str, dict[int, float]] = {}
+
+        if n_teams == 12:
+            # Official 12-team CFP bracket: top 4 receive first-round byes
+            r1_5_12 = _play_match({4: 1.0}, {11: 1.0}, first_is_home=first_round_home)
+            r1_8_9 = _play_match({7: 1.0}, {8: 1.0}, first_is_home=first_round_home)
+            r1_6_11 = _play_match({5: 1.0}, {10: 1.0}, first_is_home=first_round_home)
+            r1_7_10 = _play_match({6: 1.0}, {9: 1.0}, first_is_home=first_round_home)
+
+            qf_reach: dict[int, float] = {0: 1.0, 1: 1.0, 2: 1.0, 3: 1.0}
+            for dist in (r1_5_12, r1_8_9, r1_6_11, r1_7_10):
+                for idx, val in dist.items():
+                    qf_reach[idx] = val
+            round_probs["Quarterfinals"] = qf_reach
+
+            qf_1 = _play_match({0: 1.0}, r1_8_9, first_is_home=False)
+            qf_4 = _play_match({3: 1.0}, r1_5_12, first_is_home=False)
+            qf_3 = _play_match({2: 1.0}, r1_6_11, first_is_home=False)
+            qf_2 = _play_match({1: 1.0}, r1_7_10, first_is_home=False)
+
+            sf_reach: dict[int, float] = {}
+            for dist in (qf_1, qf_4, qf_3, qf_2):
+                for idx, val in dist.items():
+                    sf_reach[idx] = val
+            round_probs["Semifinals"] = sf_reach
+
+            sf_top = _play_match(qf_1, qf_4, first_is_home=False)
+            sf_bot = _play_match(qf_2, qf_3, first_is_home=False)
+
+            champ_reach: dict[int, float] = {}
+            for dist in (sf_top, sf_bot):
+                for idx, val in dist.items():
+                    champ_reach[idx] = val
+            round_probs["Championship"] = champ_reach
+
+            title_dist = _play_match(sf_top, sf_bot, first_is_home=False)
+            round_probs["Champion"] = title_dist
+        else:
+            # Standard power-of-2 bracket (4, 8, 16)
+            def _seed_order(size: int) -> list[int]:
+                order = [0, 1]
+                while len(order) < size:
+                    nxt_size = len(order) * 2
+                    order = [x for pair in ((s, nxt_size - 1 - s) for s in order) for x in pair]
+                return order
+
+            current = [{idx: 1.0} for idx in _seed_order(n_teams)]
+            round_idx = 0
+            round_labels = {
+                16: ["Quarterfinals", "Semifinals", "Championship", "Champion"],
+                8: ["Semifinals", "Championship", "Champion"],
+                4: ["Championship", "Champion"],
+            }[n_teams]
+            while len(current) > 1:
+                next_round = []
+                use_home = first_round_home and round_idx == 0 and n_teams >= 8
+                for i in range(0, len(current), 2):
+                    # Higher seed (smaller index) gets home if campus first round
+                    a_dist, b_dist = current[i], current[i + 1]
+                    a_seed = min(a_dist.keys())
+                    b_seed = min(b_dist.keys())
+                    if a_seed <= b_seed:
+                        next_round.append(_play_match(a_dist, b_dist, first_is_home=use_home))
+                    else:
+                        next_round.append(_play_match(b_dist, a_dist, first_is_home=use_home))
+                label = round_labels[round_idx]
+                merged_dist: dict[int, float] = {}
+                for dist in next_round:
+                    for idx, val in dist.items():
+                        merged_dist[idx] = val
+                round_probs[label] = merged_dist
+                current = next_round
+                round_idx += 1
+
+        rows = []
+        for seed_idx, prof in enumerate(profiles):
+            row: dict[str, Any] = {
+                "seed": seed_idx + 1,
+                "team_id": prof.team_id,
+                "team_name": prof.display_name,
+                "power_rank": prof.rank,
+                "power_rating": round(prof.power_rating, 2),
+            }
+            for label, dist in round_probs.items():
+                col_name = f"prob_{label.lower()}"
+                row[col_name] = round(dist.get(seed_idx, 0.0), 4)
+            rows.append(row)
+        return pd.DataFrame(rows)
+
+
+def _compute_effective_weeks(games: pd.DataFrame) -> pd.Series:
+    """Compute chronological effective week across regular and postseason games.
+
+    Regular-season games keep their integer week unchanged. When postseason games are
+    present in a season, they are placed chronologically after the regular season using
+    their date offset (so bowl/CFP rounds in Dec/Jan never wrap back to week 1 weights).
+    """
+    eff = games["week"].astype(float).copy()
+    if "season_type" not in games.columns:
+        return eff
+    season_types = games["season_type"].astype(str).str.lower()
+    if not (season_types == "postseason").any():
+        return eff
+
+    for season_val in games["season"].unique():
+        s_mask = games["season"] == season_val
+        post_mask = s_mask & (season_types == "postseason")
+        if not post_mask.any():
+            continue
+        reg_mask = s_mask & (season_types != "postseason")
+        reg_max = float(games.loc[reg_mask, "week"].max()) if reg_mask.any() else 0.0
+        post_dates = pd.to_datetime(games.loc[post_mask, "game_date"], utc=True)
+        post_start = post_dates.min()
+        date_weeks = 1.0 + np.floor((post_dates - post_start).dt.total_seconds() / (7.0 * 86400.0))
+        post_weeks = games.loc[post_mask, "week"].astype(float)
+        eff.loc[post_mask] = reg_max + np.maximum(post_weeks, date_weeks)
+    return eff
+
 
 def _assign_tier(rating: float) -> str:
     if rating >= 14.0:
@@ -605,10 +968,14 @@ def fit_power_rankings(
     | None = None,
     priors: dict[str | int, float] | None = None,
     talent_scores: dict[str | int, float] | None = None,
+    returning_production: dict[str | int, float] | None = None,
     home_advantage: float = DEFAULT_HOME_ADVANTAGE,
     recency_decay: float = DEFAULT_RECENCY_DECAY,
     prior_weight: float = DEFAULT_PRIOR_WEIGHT,
     iterations: int = 15,
+    previous_ranks: dict[str | int, int] | PowerRankings | None = None,
+    calculate_movement: bool = True,
+    margin_std: float | None = None,
 ) -> PowerRankings:
     """Compute opponent-adjusted offensive, defensive, and net power ratings."""
     games = validate_games(games)
@@ -619,8 +986,50 @@ def fit_power_rankings(
     if completed_games.empty:
         raise ValueError("Cannot fit power rankings without completed games.")
 
-    season = int(completed_games["season"].iloc[0])
-    max_week = int(completed_games["week"].max())
+    completed_games["_eff_week"] = _compute_effective_weeks(completed_games)
+    season = int(completed_games["season"].max())
+    season_games = completed_games[completed_games["season"] == season]
+    max_eff_week = float(season_games["_eff_week"].max())
+
+    # Resolve previous period rankings for movement calculation
+    resolved_prev_ranks: dict[str | int, int] = {}
+    if previous_ranks is not None:
+        if isinstance(previous_ranks, PowerRankings):
+            resolved_prev_ranks = {tid: prof.rank for tid, prof in previous_ranks.teams.items()}
+        elif isinstance(previous_ranks, dict):
+            resolved_prev_ranks = dict(previous_ranks)
+    elif calculate_movement:
+        prev_games = completed_games[
+            (completed_games["season"] < season)
+            | (
+                (completed_games["season"] == season)
+                & (completed_games["_eff_week"] < max_eff_week)
+            )
+        ].copy()
+        if not prev_games.empty:
+            prev_game_ids = set(prev_games["game_id"])
+            prev_stats = stats[stats["game_id"].isin(prev_game_ids)].copy()
+            try:
+                prev_rankings = fit_power_rankings(
+                    games=prev_games,
+                    stats=prev_stats,
+                    team_names=team_names,
+                    team_conferences=team_conferences,
+                    conference_weight=conference_weight,
+                    advanced_metrics=advanced_metrics,
+                    priors=priors,
+                    talent_scores=talent_scores,
+                    returning_production=returning_production,
+                    home_advantage=home_advantage,
+                    recency_decay=recency_decay,
+                    prior_weight=prior_weight,
+                    iterations=iterations,
+                    calculate_movement=False,
+                    margin_std=margin_std,
+                )
+                resolved_prev_ranks = {tid: prof.rank for tid, prof in prev_rankings.teams.items()}
+            except Exception:
+                resolved_prev_ranks = {}
 
     # Resolve conference mappings
     team_conf_map: dict[str | int, str] = {}
@@ -634,8 +1043,21 @@ def fit_power_rankings(
         except Exception:
             team_conf_map = {}
 
+    def _resolve_name(tid: str | int) -> str | None:
+        if not team_names:
+            return None
+        val = team_names.get(tid)
+        if val is not None:
+            return val
+        val = team_names.get(str(tid))
+        if val is not None:
+            return val
+        if isinstance(tid, str) and tid.isdigit():
+            return team_names.get(int(tid))
+        return None
+
     def _team_conf(tid: str | int) -> str:
-        name = team_names.get(tid) if team_names else None
+        name = _resolve_name(tid)
         return (
             team_conf_map.get(tid)
             or team_conf_map.get(str(tid))
@@ -658,7 +1080,7 @@ def fit_power_rankings(
 
     # Build per-team box game records
     merged = stats.merge(
-        completed_games[["game_id", "season", "week", "neutral_site", "game_date"]],
+        completed_games[["game_id", "season", "week", "_eff_week", "neutral_site", "game_date"]],
         on="game_id",
         how="inner",
     )
@@ -668,12 +1090,14 @@ def fit_power_rankings(
     # Calculate league points per game and margin standard deviation
     league_points = float(merged["points"].mean())
     margins = completed_games["home_score"] - completed_games["away_score"]
-    margin_std = max(float(margins.std(ddof=1)), 8.0) if len(margins) > 1 else DEFAULT_MARGIN_STD
+    computed_margin_std = (
+        max(float(margins.std(ddof=1)), 8.0) if len(margins) > 1 else DEFAULT_MARGIN_STD
+    )
+    margin_std = max(float(margin_std), 8.0) if margin_std is not None else computed_margin_std
 
-    # Pre-calculate game weights using recency decay
-    # weight = decay ** (max_week - week)
-    merged["recency_weight"] = recency_decay ** (max_week - merged["week"]).clip(lower=0)
-    merged["recent_form_weight"] = 0.78 ** (max_week - merged["week"]).clip(lower=0)
+    # Pre-calculate game weights using chronological effective week recency decay
+    merged["recency_weight"] = recency_decay ** (max_eff_week - merged["_eff_week"]).clip(lower=0.0)
+    merged["recent_form_weight"] = 0.78 ** (max_eff_week - merged["_eff_week"]).clip(lower=0.0)
 
     # Pre-index team and opponent records for fast O(1) retrieval
     team_games_map: dict[str | int, pd.DataFrame] = {
@@ -752,16 +1176,50 @@ def fit_power_rankings(
         }
 
     # Initialize ratings
-    # Base prior from talent or prior ratings if provided
+    # Base prior from talent, returning production, or manual priors if provided
     team_priors: dict[str | int, float] = {}
+    valid_talents = (
+        [float(v) for v in talent_scores.values() if v is not None] if talent_scores else []
+    )
+    avg_talent = float(np.mean(valid_talents)) if valid_talents else 600.0
+
+    valid_rets = (
+        [float(v) for v in returning_production.values() if v is not None]
+        if returning_production
+        else []
+    )
+    avg_ret = float(np.mean(valid_rets)) if valid_rets else 0.55
+
     for team_id in all_teams:
+        team_name = _resolve_name(team_id)
         prior_val = 0.0
-        if priors and team_id in priors:
-            prior_val = priors[team_id]
-        elif talent_scores and team_id in talent_scores:
-            # Map talent score (e.g. 0-100 or 500-1000) to rating spread
-            avg_talent = float(np.mean(list(talent_scores.values())))
-            prior_val = (talent_scores[team_id] - avg_talent) * 0.25
+        if priors:
+            p_val = priors.get(team_id)
+            if p_val is None:
+                p_val = priors.get(str(team_id))
+            if p_val is None and team_name:
+                p_val = priors.get(team_name)
+            if p_val is not None:
+                prior_val = float(p_val)
+        else:
+            if talent_scores:
+                t_score = talent_scores.get(team_id)
+                if t_score is None:
+                    t_score = talent_scores.get(str(team_id))
+                if t_score is None and team_name:
+                    t_score = talent_scores.get(team_name)
+                if t_score is not None:
+                    prior_val += (float(t_score) - avg_talent) * 0.045
+
+            if returning_production:
+                r_score = returning_production.get(team_id)
+                if r_score is None:
+                    r_score = returning_production.get(str(team_id))
+                if r_score is None and team_name:
+                    r_score = returning_production.get(team_name)
+                if r_score is not None:
+                    prior_val += (float(r_score) - avg_ret) * 12.0
+
         team_priors[team_id] = prior_val
 
     # Initialize offensive and defensive ratings
@@ -831,6 +1289,39 @@ def fit_power_rankings(
         ratings = [off_ratings[t] + def_ratings[t] for t in c_tids]
         conf_mean_rating[c] = float(np.mean(ratings)) if ratings else 0.0
 
+    # Calculate baseline advanced metrics across all teams for centering
+    all_adv = [
+        adv_lookup.get(t)
+        or adv_lookup.get(str(t))
+        or (adv_lookup.get(_resolve_name(t)) if _resolve_name(t) else None)
+        for t in all_teams
+    ]
+    valid_ppa = [
+        float(a["ppa_per_play"])
+        for a in all_adv
+        if isinstance(a, dict) and "ppa_per_play" in a and a["ppa_per_play"] != 0.0
+    ]
+    valid_ppa_opp = [
+        float(a["ppa_per_play_allowed"])
+        for a in all_adv
+        if isinstance(a, dict) and "ppa_per_play_allowed" in a and a["ppa_per_play_allowed"] != 0.0
+    ]
+    valid_sr = [
+        float(a["success_rate"])
+        for a in all_adv
+        if isinstance(a, dict) and "success_rate" in a and a["success_rate"] != 0.0
+    ]
+    valid_sr_opp = [
+        float(a["success_rate_allowed"])
+        for a in all_adv
+        if isinstance(a, dict) and "success_rate_allowed" in a and a["success_rate_allowed"] != 0.0
+    ]
+
+    avg_ppa = float(np.mean(valid_ppa)) if valid_ppa else 0.15
+    avg_ppa_opp = float(np.mean(valid_ppa_opp)) if valid_ppa_opp else 0.15
+    avg_sr = float(np.mean(valid_sr)) if valid_sr else 0.40
+    avg_sr_opp = float(np.mean(valid_sr_opp)) if valid_sr_opp else 0.40
+
     # Apply Bayesian prior shrinkage with conference strength weighting
     final_power: dict[str | int, float] = {}
     final_off: dict[str | int, float] = {}
@@ -848,12 +1339,34 @@ def fit_power_rankings(
             effective_prior = p_base
 
         denom = n + prior_weight
-        final_off[team] = float(
-            (n * off_ratings[team] + (prior_weight * effective_prior / 2.0)) / denom
+        raw_off = (n * off_ratings[team] + (prior_weight * effective_prior / 2.0)) / denom
+        raw_def = (n * def_ratings[team] + (prior_weight * effective_prior / 2.0)) / denom
+
+        team_name = _resolve_name(team)
+        adv = (
+            adv_lookup.get(team)
+            or adv_lookup.get(str(team))
+            or (team_name and adv_lookup.get(team_name))
+            or {}
         )
-        final_def[team] = float(
-            (n * def_ratings[team] + (prior_weight * effective_prior / 2.0)) / denom
-        )
+        if adv and ("ppa_per_play" in adv or "success_rate" in adv):
+            team_ppa = float(adv.get("ppa_per_play", avg_ppa))
+            team_ppa_opp = float(adv.get("ppa_per_play_allowed", avg_ppa_opp))
+            team_sr = float(adv.get("success_rate", avg_sr))
+            team_sr_opp = float(adv.get("success_rate_allowed", avg_sr_opp))
+
+            ppa_off = (team_ppa - avg_ppa) * 65.0
+            ppa_def = (avg_ppa_opp - team_ppa_opp) * 65.0
+            sr_off = (team_sr - avg_sr) * 70.0
+            sr_def = (avg_sr_opp - team_sr_opp) * 70.0
+
+            # Option A Blended Power Rating: 50% score margin, 35% EPA/PPA, 15% Success Rate
+            final_off[team] = float(0.50 * raw_off + 0.35 * ppa_off + 0.15 * sr_off)
+            final_def[team] = float(0.50 * raw_def + 0.35 * ppa_def + 0.15 * sr_def)
+        else:
+            final_off[team] = float(raw_off)
+            final_def[team] = float(raw_def)
+
         final_power[team] = float(final_off[team] + final_def[team])
 
     # Calculate Strength of Schedule (SOS)
@@ -891,11 +1404,12 @@ def fit_power_rankings(
     # Sort teams by power rating and build profiles
     sorted_teams = sorted(all_teams, key=lambda t: final_power[t], reverse=True)
     profiles: dict[str | int, TeamPowerProfile] = {}
+    has_prev_data = bool(resolved_prev_ranks)
 
     for rank, team in enumerate(sorted_teams, start=1):
         pr = final_power[team]
         stats_dict = stat_profiles.get(team, {})
-        team_name = team_names.get(team) if team_names else None
+        team_name = _resolve_name(team)
         adv_entry = (
             adv_lookup.get(team)
             or adv_lookup.get(str(team))
@@ -903,10 +1417,44 @@ def fit_power_rankings(
             or {}
         )
 
+        prev_rank = resolved_prev_ranks.get(team)
+        if prev_rank is None and str(team) in resolved_prev_ranks:
+            prev_rank = resolved_prev_ranks[str(team)]
+        if prev_rank is None and isinstance(team, str) and team.isdigit():
+            prev_rank = resolved_prev_ranks.get(int(team))
+        if prev_rank is None and team_name and team_name in resolved_prev_ranks:
+            prev_rank = resolved_prev_ranks.get(team_name)
+
+        is_new = has_prev_data and (prev_rank is None)
+        rank_change = (prev_rank - rank) if prev_rank is not None else None
+
+        t_val = 0.0
+        if talent_scores:
+            t_raw = (
+                talent_scores.get(team)
+                or talent_scores.get(str(team))
+                or (team_name and talent_scores.get(team_name))
+            )
+            if t_raw is not None:
+                t_val = float(t_raw)
+
+        ret_val = 0.0
+        if returning_production:
+            ret_raw = (
+                returning_production.get(team)
+                or returning_production.get(str(team))
+                or (team_name and returning_production.get(team_name))
+            )
+            if ret_raw is not None:
+                ret_val = float(ret_raw)
+
         profiles[team] = TeamPowerProfile(
             team_id=team,
             team_name=team_name,
             rank=rank,
+            previous_rank=prev_rank,
+            rank_change=rank_change,
+            is_new=is_new,
             conference=_team_conf(team),
             tier=_assign_tier(pr),
             power_rating=pr,
@@ -939,6 +1487,16 @@ def fit_power_rankings(
             ppa_per_play_allowed=adv_entry.get("ppa_per_play_allowed", 0.0),
             explosiveness=adv_entry.get("explosiveness", 0.0),
             havoc_rate=adv_entry.get("havoc_rate", 0.0),
+            talent_score=t_val,
+            returning_production=ret_val,
+            stuff_rate=adv_entry.get("stuff_rate", 0.0),
+            def_stuff_rate=adv_entry.get("def_stuff_rate", 0.0),
+            line_yards=adv_entry.get("line_yards", 0.0),
+            power_success=adv_entry.get("power_success", 0.0),
+            standard_downs_sr=adv_entry.get("standard_downs_sr", 0.0),
+            passing_downs_sr=adv_entry.get("passing_downs_sr", 0.0),
+            standard_downs_sr_allowed=adv_entry.get("standard_downs_sr_allowed", 0.0),
+            passing_downs_sr_allowed=adv_entry.get("passing_downs_sr_allowed", 0.0),
         )
 
     return PowerRankings(

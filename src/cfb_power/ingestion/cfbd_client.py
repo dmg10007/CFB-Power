@@ -15,7 +15,24 @@ from dotenv import load_dotenv
 load_dotenv()
 
 BASE_URL = "https://api.collegefootballdata.com"
-SAFE_ENDPOINTS = frozenset({"/games", "/games/teams", "/game/box/advanced", "/teams", "/lines"})
+SAFE_ENDPOINTS = frozenset(
+    {
+        "/games",
+        "/games/teams",
+        "/game/box/advanced",
+        "/teams",
+        "/lines",
+        "/stats/game/advanced",
+        "/stats/season/advanced",
+        "/talent",
+        "/player/returning",
+        "/games/weather",
+        "/drives",
+        "/ratings/sp",
+        "/ratings/fpi",
+        "/ratings/elo",
+    }
+)
 
 
 class CfbdHttpError(RuntimeError):
@@ -98,3 +115,39 @@ class CfbdClient:
         if week is not None:
             params["week"] = week
         return self.get_json("/lines", params)
+
+    def get_game_advanced_stats(
+        self, season: int, week: int | None = None, season_type: str = "regular"
+    ) -> list[dict[str, Any]]:
+        params: dict[str, Any] = {"year": season, "seasonType": season_type}
+        if week is not None:
+            params["week"] = week
+        return self.get_json("/stats/game/advanced", params)
+
+    def get_season_advanced_stats(self, season: int) -> list[dict[str, Any]]:
+        return self.get_json("/stats/season/advanced", {"year": season})
+
+    def get_talent(self, season: int) -> list[dict[str, Any]]:
+        return self.get_json("/talent", {"year": season})
+
+    def get_returning_production(self, season: int) -> list[dict[str, Any]]:
+        return self.get_json("/player/returning", {"year": season})
+
+    def get_weather(
+        self, season: int, week: int | None = None, season_type: str = "regular"
+    ) -> list[dict[str, Any]]:
+        params: dict[str, Any] = {"year": season, "seasonType": season_type}
+        if week is not None:
+            params["week"] = week
+        return self.get_json("/games/weather", params)
+
+    def get_drives(
+        self, season: int, week: int | None = None, season_type: str = "regular"
+    ) -> list[dict[str, Any]]:
+        params: dict[str, Any] = {"year": season, "seasonType": season_type}
+        if week is not None:
+            params["week"] = week
+        return self.get_json("/drives", params)
+
+    def get_sp_ratings(self, season: int) -> list[dict[str, Any]]:
+        return self.get_json("/ratings/sp", {"year": season})

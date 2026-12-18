@@ -1,8 +1,19 @@
 from unittest.mock import Mock
 
+import pandas as pd
 import pytest
 
-from cfb_power.dashboard_service import read_key, refresh, save_key
+from cfb_power.dashboard_service import (
+    DEFAULT_TIMEZONE,
+    convert_kickoff_series,
+    format_kickoff,
+    get_timezone_abbreviation,
+    read_key,
+    read_timezone,
+    refresh,
+    save_key,
+    save_timezone,
+)
 
 
 def test_save_preserves_settings_and_is_private(tmp_path):
@@ -77,3 +88,84 @@ def test_pipeline_uses_returned_dataset(tmp_path):
     )
     assert [call.kwargs["week"] for call in capture.call_args_list] == [6, 7]
     forecast.assert_called_once_with("exact-dataset", tmp_path)
+
+
+def test_timezone_abbreviation():
+    assert get_timezone_abbreviation("US/Eastern (ET)") == "ET"
+    assert get_timezone_abbreviation("US/Central (CT)") == "CT"
+    assert get_timezone_abbreviation("US/Mountain (MT)") == "MT"
+    assert get_timezone_abbreviation("US/Pacific (PT)") == "PT"
+    assert get_timezone_abbreviation("UTC") == "UTC"
+
+
+def test_format_kickoff():
+    val = "2026-10-27 23:00 UTC"
+    assert format_kickoff(val, "US/Eastern (ET)") == "2026-10-27 19:00 EDT"
+    assert format_kickoff(val, "US/Central (CT)") == "2026-10-27 18:00 CDT"
+    assert format_kickoff(val, "US/Mountain (MT)") == "2026-10-27 17:00 MDT"
+    assert format_kickoff(val, "US/Pacific (PT)") == "2026-10-27 16:00 PDT"
+    assert format_kickoff(val, "UTC") == "2026-10-27 23:00 UTC"
+
+    # Winter (standard time) test
+    winter_val = "2026-11-28 17:00 UTC"
+    assert format_kickoff(winter_val, "US/Eastern (ET)") == "2026-11-28 12:00 EST"
+    assert format_kickoff(winter_val, "US/Central (CT)") == "2026-11-28 11:00 CST"
+
+    # Edge cases
+    assert format_kickoff(None) == ""
+    assert format_kickoff("") == ""
+    assert format_kickoff("   ") == ""
+    assert format_kickoff("not-a-date") == "not-a-date"
+
+
+def test_convert_kickoff_series():
+    s = pd.Series(
+        [
+            "2026-10-27 23:00 UTC",
+            "2026-11-28 17:00 UTC",
+            "",
+            None,
+            "unparseable",
+        ]
+    )
+    converted = convert_kickoff_series(s, "US/Eastern (ET)")
+    assert converted.iloc[0] == "2026-10-27 19:00 EDT"
+    assert converted.iloc[1] == "2026-11-28 12:00 EST"
+    assert converted.iloc[2] == ""
+    assert converted.iloc[3] == ""
+    assert converted.iloc[4] == "unparseable"
+
+    # Empty series
+    empty = pd.Series([], dtype=object)
+    assert convert_kickoff_series(empty).empty
+
+
+def test_save_and_read_timezone(tmp_path):
+    # Default when .env missing or empty
+    assert read_timezone(tmp_path) == DEFAULT_TIMEZONE
+
+    # Save preference
+    save_timezone(tmp_path, "US/Pacific (PT)")
+    assert read_timezone(tmp_path) == "US/Pacific (PT)"
+    env_content = (tmp_path / ".env").read_text()
+    assert (
+        "CFB_TIMEZONE='US/Pacific (PT)'" in env_content
+        or 'CFB_TIMEZONE="US/Pacific (PT)"' in env_content
+        or "CFB_TIMEZONE=US/Pacific (PT)" in env_content
+    )
+
+    # Save by IANA name resolves to canonical key
+    save_timezone(tmp_path, "US/Central")
+    assert read_timezone(tmp_path) == "US/Central (CT)"
+
+    # Reject invalid timezone
+    with pytest.raises(ValueError, match="Unknown timezone"):
+        save_timezone(tmp_path, "Invalid/Timezone")
+
+    # Reject symlink
+    target = tmp_path / "target"
+    target.write_text("unchanged")
+    (tmp_path / ".env").unlink()
+    (tmp_path / ".env").symlink_to(target)
+    with pytest.raises(ValueError, match="Refusing to replace a symlinked .env"):
+        save_timezone(tmp_path, "US/Eastern (ET)")

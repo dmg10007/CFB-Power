@@ -23,7 +23,9 @@ def main() -> None:
                 path_obj = Path(file_path)
                 if path_obj.is_file():
                     # Format and fix with ruff if .venv exists
-                    venv_ruff = Path(__file__).resolve().parent.parent.parent / ".venv" / "bin" / "ruff"
+                    venv_ruff = (
+                        Path(__file__).resolve().parent.parent.parent / ".venv" / "bin" / "ruff"
+                    )
                     ruff_cmd = str(venv_ruff) if venv_ruff.is_file() else "ruff"
                     subprocess.run(
                         [ruff_cmd, "format", str(path_obj)],

@@ -18,7 +18,7 @@ Schedule id, season, week, startDate, homeId, awayId, homePoints, awayPoints, ne
 
 Basic totalYards, netPassingYards, rushingYards, and turnovers are parsed as integers. Negative net yardage is allowed; counts are nonnegative. thirdDownEff and completionAttempts use successes-attempts pairs. totalPenaltiesYards uses penalties-yards. possessionTime is converted from minutes:seconds, with seconds below 60.
 
-Opponent ID and points allowed come from the schedule. Takeaways equal the opponent's reported turnovers, not fumblesRecovered. Every completed game must have exactly one box with exactly two matching team IDs, correct homeAway roles, and matching scores. Duplicate games, boxes, team IDs, and stat categories fail. Missing required stats and inconsistent total/passing/rushing yards also fail. Unknown stat categories are retained only in raw fixtures, not canonical outputs.
+Opponent ID and points allowed come from the schedule. Takeaways equal the opponent's reported turnovers, not fumblesRecovered. Every completed game must have exactly one box with exactly two matching team IDs, correct homeAway roles, and matching scores. Duplicate games, boxes, team IDs, and stat categories fail. Missing required stats and gross yardage component disagreements (>50 yards) also fail; minor discrepancies (<=50 yards) stemming from sacks or team losses are reconciled to passing + rushing. Unknown stat categories are retained only in raw fixtures, not canonical outputs.
 
 ## Fixtures and scope
 

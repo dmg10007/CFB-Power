@@ -8,6 +8,66 @@ import time
 from pathlib import Path
 
 
+def _render_forecast_cards(st, pd, display_df):
+    """Render game forecast cards using native Streamlit widgets for dark-mode support."""
+    for idx in range(0, len(display_df), 2):
+        row_cols = st.columns(2)
+        for col_idx, (_, game) in enumerate(display_df.iloc[idx : idx + 2].iterrows()):
+            with row_cols[col_idx]:
+                home_name = game.get("home_team", "Home")
+                away_name = game.get("away_team", "Away")
+                fav_name = game.get("favorite") or (
+                    home_name if game.get("projected_spread_home", 0.0) >= 0 else away_name
+                )
+                model_spr = game.get("model_spread")
+                if model_spr is None or pd.isna(model_spr):
+                    model_spr = -abs(game.get("projected_spread_home", 0.0))
+
+                total_val = game.get("projected_total", 0.0)
+                prob_val = game.get("home_win_probability", 0.5)
+                home_pts = game.get("home_expected_points", 0.0)
+                away_pts = game.get("away_expected_points", 0.0)
+                kickoff = game.get("kickoff_utc", "")
+
+                favored_str = f"{fav_name} {model_spr:+.1f}"
+
+                with st.container(border=True):
+                    notes = str(game.get("game_notes") or "").strip()
+                    date_line = f"🏆 **{notes}** · 📅 {kickoff}" if notes else f"📅 {kickoff}"
+                    st.markdown(date_line)
+                    st.markdown(f"**{away_name}** @ **{home_name}**")
+                    c1, c2, c3 = st.columns(3)
+                    c1.metric("Proj Score", f"{away_pts:.0f} – {home_pts:.0f}")
+                    c2.metric("Model Line", favored_str)
+                    c3.metric("O/U", f"{total_val:.1f}")
+                    st.caption(
+                        f"Win Probability: {home_name} **{prob_val:.1%}** · "
+                        f"{away_name} **{1.0 - prob_val:.1%}**"
+                    )
+
+                    m_spread_val = game.get("market_spread")
+                    est_val = game.get("estimated_value")
+                    val_pick = game.get("value_pick")
+                    v_tier_val = game.get("value_tier")
+                    if m_spread_val is not None and not pd.isna(m_spread_val):
+                        val_str = (
+                            f" · Value: {val_pick} (+{est_val:.1f} pts)"
+                            if est_val and val_pick
+                            else ""
+                        )
+                        tier_emoji = (
+                            "🟢"
+                            if v_tier_val == "Strong Value"
+                            else "🟡"
+                            if v_tier_val == "Moderate Value"
+                            else "⚪"
+                        )
+                        st.caption(
+                            f"**Market:** {fav_name} {m_spread_val:+.1f}{val_str} "
+                            f"{tier_emoji} {v_tier_val}"
+                        )
+
+
 def main():
     import importlib
     import sys
@@ -17,27 +77,39 @@ def main():
     from dotenv import dotenv_values
 
     # Invalidate cached modules so code modifications take effect on page reload
-    for mod in ("cfb_power.power_ranking", "cfb_power.dashboard_power", "cfb_power.team_names"):
-        if mod in sys.modules:
-            try:
-                importlib.reload(sys.modules[mod])
-            except (ImportError, TypeError):
-                pass
+    if "pytest" not in sys.modules:
+        for mod in (
+            "cfb_power.power_ranking",
+            "cfb_power.dashboard_power",
+            "cfb_power.team_names",
+            "cfb_power.dashboard_service",
+            "cfb_power.results_ui",
+        ):
+            if mod in sys.modules:
+                try:
+                    importlib.reload(sys.modules[mod])
+                except (ImportError, TypeError):
+                    pass
 
     from cfb_power.dashboard_power import (
         get_live_power_rankings,
         render_matchup_analyzer_tab,
+        render_postseason_lab_tab,
         render_power_rankings_tab,
     )
-    from cfb_power.dashboard_service import read_key, refresh, save_key
-    from cfb_power.dataset_workflow import discover_snapshots
-    from cfb_power.ingestion.cfbd_batch import ingest_cfbd_batch
+    from cfb_power.dashboard_service import (
+        TIMEZONE_MAP,
+        convert_kickoff_series,
+        get_timezone_abbreviation,
+        read_key,
+        read_timezone,
+        save_key,
+        save_timezone,
+    )
     from cfb_power.ingestion.cfbd_client import CfbdClient
     from cfb_power.results_ui import render_results
-    from cfb_power.revisions import ReviewRequired, assemble_or_review
     from cfb_power.revisions_ui import render_review
     from cfb_power.team_names import enrich_predictions_frame, resolve_team_names
-    from cfb_power.upcoming import predict_upcoming
 
     root = Path(__file__).resolve().parents[2]
     settings = dotenv_values(root / ".env")
@@ -57,6 +129,22 @@ def main():
         "Opponent-adjusted Ridge ratings · situational efficiency analytics · weekly game forecasts"
     )
 
+    persisted_tz = read_timezone(root)
+    if "selected_tz" not in st.session_state:
+        st.session_state.selected_tz = persisted_tz
+    if "sidebar_tz" not in st.session_state:
+        st.session_state.sidebar_tz = st.session_state.selected_tz
+    if "forecast_tz" not in st.session_state:
+        st.session_state.forecast_tz = st.session_state.selected_tz
+
+    def sync_tz_from_sidebar():
+        st.session_state.selected_tz = st.session_state.sidebar_tz
+        st.session_state.forecast_tz = st.session_state.sidebar_tz
+
+    def sync_tz_from_forecast():
+        st.session_state.selected_tz = st.session_state.forecast_tz
+        st.session_state.sidebar_tz = st.session_state.forecast_tz
+
     with st.sidebar:
         st.markdown("### 🏈 Controls")
         if st.button("🔄 Reload Data & Clear Cache"):
@@ -64,23 +152,39 @@ def main():
             st.cache_resource.clear()
             st.rerun()
 
+        st.markdown("---")
+        st.markdown("### 🕒 Kickoff Timezone")
+        st.selectbox(
+            "Display Timezone",
+            options=list(TIMEZONE_MAP.keys()),
+            key="sidebar_tz",
+            on_change=sync_tz_from_sidebar,
+            help="Choose the timezone used to display kickoff times across the dashboard.",
+        )
+
     # Load power rankings and team names
     rankings_obj, rankings_df, team_names = get_live_power_rankings(data_dir)
     if not team_names:
         team_names = resolve_team_names(data_dir)
 
-    rankings_tab, matchup_tab, forecasts_tab, sunday_tab, results_tab, update_tab, settings_tab = (
-        st.tabs(
-            [
-                "🏆 Power Rankings",
-                "⚔️ Matchup Analyzer",
-                "📈 Weekly Forecasts",
-                "🔄 Sunday Weekly Update",
-                "📊 Results Report",
-                "📥 Ingestion & Revisions",
-                "⚙️ Settings",
-            ]
-        )
+    (
+        rankings_tab,
+        matchup_tab,
+        postseason_tab,
+        forecasts_tab,
+        sunday_tab,
+        results_tab,
+        settings_tab,
+    ) = st.tabs(
+        [
+            "🏆 Power Rankings",
+            "⚔️ Matchup Analyzer",
+            "🏟️ Postseason Lab",
+            "📈 Game Forecasts",
+            "🔄 Season & Postseason Update",
+            "📊 Results Report",
+            "⚙️ Settings",
+        ]
     )
 
     busy = any(
@@ -92,10 +196,13 @@ def main():
         render_power_rankings_tab(rankings_obj, rankings_df)
 
     with matchup_tab:
-        render_matchup_analyzer_tab(rankings_obj, rankings_df)
+        render_matchup_analyzer_tab(rankings_obj, rankings_df, data_dir=data_dir)
+
+    with postseason_tab:
+        render_postseason_lab_tab(rankings_obj, rankings_df, data_dir=data_dir)
 
     with forecasts_tab:
-        st.subheader("📈 Weekly Matchup Forecasts & Historical Runs")
+        st.subheader("📈 Matchup Forecasts (Regular Season & Postseason)")
         runs = []
         for path in sorted((data_dir / "runs").glob("*/predictions_*/manifest.json"), reverse=True):
             try:
@@ -151,8 +258,11 @@ def main():
                 )
                 m4.metric("Home Teams Favored", f"{home_fav_pct:.1%}")
 
+                active_tz = st.session_state.selected_tz
+                tz_abbrev = get_timezone_abbreviation(active_tz)
+
                 # Filtering
-                f1, f2, f3 = st.columns([3, 1, 1])
+                f1, f2, f3, f4 = st.columns([2.5, 1.2, 1.3, 1.0])
                 with f1:
                     filter_q = st.text_input("🔍 Filter games by team name", key="forecast_filter")
                 with f2:
@@ -161,9 +271,21 @@ def main():
                         help="Filter to matchups with ≥ 2.0 pts spread or total edge against the market",
                     )
                 with f3:
+                    st.selectbox(
+                        "🕒 Timezone",
+                        options=list(TIMEZONE_MAP.keys()),
+                        key="forecast_tz",
+                        on_change=sync_tz_from_forecast,
+                        help="Convert kickoff times to this timezone",
+                    )
+                with f4:
                     view_mode = st.radio("View", ["Table", "Cards"], horizontal=True)
 
-                display_df = preds
+                display_df = preds.copy()
+                if "kickoff_utc" in display_df.columns:
+                    display_df["kickoff_utc"] = convert_kickoff_series(
+                        display_df["kickoff_utc"], active_tz
+                    )
                 if only_value and "value_tier" in display_df.columns:
                     display_df = display_df[
                         display_df["value_tier"].isin(["Strong Value", "Moderate Value"])
@@ -175,34 +297,33 @@ def main():
                     ]
 
                 pred_config = {
+                    "game_notes": st.column_config.TextColumn("Bowl / Note", width="medium"),
+                    "season_type": st.column_config.TextColumn("Phase", width="small"),
                     "matchup": st.column_config.TextColumn("Matchup", width="medium"),
-                    "kickoff_utc": st.column_config.TextColumn("Kickoff (UTC)"),
-                    "home_team": st.column_config.TextColumn("Home Team"),
-                    "away_team": st.column_config.TextColumn("Away Team"),
-                    "home_expected_points": st.column_config.NumberColumn(
-                        "Home Proj Pts", format="%.1f"
+                    "kickoff_utc": st.column_config.TextColumn(f"Kickoff ({tz_abbrev})"),
+                    "favorite": st.column_config.TextColumn(
+                        "Favorite", help="Projected / Market Favorite"
                     ),
-                    "away_expected_points": st.column_config.NumberColumn(
-                        "Away Proj Pts", format="%.1f"
-                    ),
-                    "projected_spread_home": st.column_config.NumberColumn(
-                        "Spread (Home)", format="%+.1f", help="Positive favors home team"
-                    ),
-                    "projected_total": st.column_config.NumberColumn("Total", format="%.1f"),
-                    "home_win_probability": st.column_config.ProgressColumn(
-                        "Home Win %", format="%.1f%%", min_value=0.0, max_value=1.0
+                    "model_spread": st.column_config.NumberColumn(
+                        "Model Spread",
+                        format="%+.1f",
+                        help="Model spread relative to favorite (e.g. -8.2 means favored by 8.2)",
                     ),
                     "market_spread": st.column_config.NumberColumn(
-                        "Market Spread", format="%+.1f", help="Market consensus line (Home spread)"
-                    ),
-                    "spread_edge": st.column_config.NumberColumn(
-                        "Spread Edge",
+                        "Market Spread",
                         format="%+.1f",
-                        help="Positive = Edge on Home covering; Negative = Edge on Away",
+                        help="Consensus market spread relative to favorite (e.g. -13.5)",
                     ),
-                    "market_total": st.column_config.NumberColumn(
-                        "Market O/U", format="%.1f", help="Market consensus Over/Under"
+                    "estimated_value": st.column_config.NumberColumn(
+                        "Estimated Value",
+                        format="%+.1f",
+                        help="Point value/edge comparing Model vs Market spread (+ indicates value on pick)",
                     ),
+                    "value_pick": st.column_config.TextColumn(
+                        "Value Pick", help="Specific side with spread betting value"
+                    ),
+                    "projected_total": st.column_config.NumberColumn("Model Total", format="%.1f"),
+                    "market_total": st.column_config.NumberColumn("Market O/U", format="%.1f"),
                     "total_edge": st.column_config.NumberColumn(
                         "Total Edge",
                         format="%+.1f",
@@ -210,6 +331,15 @@ def main():
                     ),
                     "value_tier": st.column_config.TextColumn(
                         "Value Tier", width="small", help="Value rating relative to market line"
+                    ),
+                    "home_expected_points": st.column_config.NumberColumn(
+                        "Home Proj Pts", format="%.1f"
+                    ),
+                    "away_expected_points": st.column_config.NumberColumn(
+                        "Away Proj Pts", format="%.1f"
+                    ),
+                    "home_win_probability": st.column_config.ProgressColumn(
+                        "Home Win %", format="%.1f%%", min_value=0.0, max_value=1.0
                     ),
                     "low_history": st.column_config.CheckboxColumn("Low History"),
                 }
@@ -225,68 +355,7 @@ def main():
                 else:
                     # Visual Card View
                     st.markdown("#### Game Forecast Cards")
-                    for idx in range(0, len(display_df), 2):
-                        row_cols = st.columns(2)
-                        for col_idx, (_, game) in enumerate(
-                            display_df.iloc[idx : idx + 2].iterrows()
-                        ):
-                            with row_cols[col_idx]:
-                                home_name = game.get("home_team", "Home")
-                                away_name = game.get("away_team", "Away")
-                                spread_val = game.get("projected_spread_home", 0.0)
-                                total_val = game.get("projected_total", 0.0)
-                                prob_val = game.get("home_win_probability", 0.5)
-                                home_pts = game.get("home_expected_points", 0.0)
-                                away_pts = game.get("away_expected_points", 0.0)
-                                kickoff = game.get("kickoff_utc", "")
-
-                                favored_str = (
-                                    f"{home_name} -{spread_val:.1f}"
-                                    if spread_val > 0
-                                    else f"{away_name} -{-spread_val:.1f}"
-                                )
-
-                                m_spread_val = game.get("market_spread")
-                                s_edge_val = game.get("spread_edge")
-                                v_tier_val = game.get("value_tier")
-                                market_html = ""
-                                if m_spread_val is not None and not pd.isna(m_spread_val):
-                                    badge_color = (
-                                        "#10B981"
-                                        if v_tier_val == "Strong Value"
-                                        else (
-                                            "#F59E0B"
-                                            if v_tier_val == "Moderate Value"
-                                            else "#64748B"
-                                        )
-                                    )
-                                    market_html = f"""
-                                        <div style="font-size: 12px; margin-top: 6px; padding-top: 6px; border-top: 1px dashed #E2E8F0; display: flex; justify-content: space-between;">
-                                            <span><strong>Market:</strong> {m_spread_val:+.1f} (Edge: {s_edge_val:+.1f})</span>
-                                            <span style="color: {badge_color}; font-weight: bold;">🎯 {v_tier_val}</span>
-                                        </div>
-                                    """
-
-                                st.markdown(
-                                    f"""
-                                    <div style="border: 1px solid #E2E8F0; border-radius: 8px; padding: 14px; margin-bottom: 12px; background: #FAFAFA;">
-                                        <div style="font-size: 11px; color: #64748B; margin-bottom: 4px;">📅 {kickoff}</div>
-                                        <div style="font-size: 16px; font-weight: bold; margin-bottom: 6px;">
-                                            {away_name} <span style="color: #64748B; font-weight: normal;">@</span> {home_name}
-                                        </div>
-                                        <div style="display: flex; justify-content: space-between; margin-bottom: 8px;">
-                                            <div><strong>Proj Score:</strong> {away_pts:.0f} - {home_pts:.0f}</div>
-                                            <div><strong>Model Line:</strong> {favored_str}</div>
-                                            <div><strong>O/U:</strong> {total_val:.1f}</div>
-                                        </div>
-                                        <div style="font-size: 12px; color: #475569;">
-                                            Win Probability: {home_name} <strong>{prob_val:.1%}</strong> · {away_name} <strong>{1.0 - prob_val:.1%}</strong>
-                                        </div>
-                                        {market_html}
-                                    </div>
-                                    """,
-                                    unsafe_allow_html=True,
-                                )
+                    _render_forecast_cards(st, pd, display_df)
 
                 with st.expander("Skipped games & exclusions"):
                     st.dataframe(pd.read_csv(run / "skipped.csv"), use_container_width=True)
@@ -315,45 +384,130 @@ def main():
                         )
 
     with sunday_tab:
-        st.subheader("🔄 Sunday Weekly Model Update & Calibration")
+        st.subheader("🔄 Season, Final Set & Postseason Update")
         st.caption(
-            "Execute the end-to-end Sunday cycle: evaluate completed week forecasts vs actual scores, "
-            "calibrate model parameters, update Power Rankings, and generate the next week's slate forecasts."
+            "Run weekly regular-season updates, lock in a final end-of-season set of Power Rankings, "
+            "or ingest and forecast the non-weekly postseason Bowl & CFP slate."
         )
-        col1, col2, col3 = st.columns(3)
-        with col1:
-            u_season = int(
-                st.number_input(
-                    "Season", min_value=2000, max_value=2100, value=2026, key="sunday_season"
+        mode_choice = st.radio(
+            "Update Mode",
+            [
+                "Final Season Set (End of Season / Lock Rankings)",
+                "Postseason (Bowls & CFP - Non-Weekly)",
+                "Weekly Regular Season Update",
+            ],
+            horizontal=True,
+            key="update_mode_choice",
+        )
+        selected_mode = (
+            "final"
+            if mode_choice.startswith("Final")
+            else ("postseason" if mode_choice.startswith("Postseason") else "weekly")
+        )
+
+        u_comp: int | None = None
+        u_next: int | None = None
+        u_comp_stype = "regular"
+
+        if selected_mode == "weekly":
+            col1, col2, col3 = st.columns(3)
+            with col1:
+                u_season = int(
+                    st.number_input(
+                        "Season", min_value=2000, max_value=2100, value=2026, key="sunday_season"
+                    )
                 )
-            )
-        with col2:
-            u_comp = int(
-                st.number_input(
-                    "Completed Week", min_value=1, max_value=25, value=7, key="sunday_comp"
+            with col2:
+                u_comp = int(
+                    st.number_input(
+                        "Completed Week", min_value=1, max_value=25, value=15, key="sunday_comp"
+                    )
                 )
-            )
-        with col3:
-            u_next = int(
-                st.number_input(
-                    "Upcoming Week to Forecast",
-                    min_value=1,
-                    max_value=25,
-                    value=8,
-                    key="sunday_next",
+            with col3:
+                u_next = int(
+                    st.number_input(
+                        "Upcoming Week to Forecast",
+                        min_value=1,
+                        max_value=25,
+                        value=16,
+                        key="sunday_next",
+                    )
                 )
-            )
+        elif selected_mode == "final":
+            col1, col2, col3 = st.columns(3)
+            with col1:
+                u_season = int(
+                    st.number_input(
+                        "Season", min_value=2000, max_value=2100, value=2026, key="sunday_season"
+                    )
+                )
+            with col2:
+                u_comp_stype = st.selectbox(
+                    "Final Set Scope",
+                    ["regular", "postseason"],
+                    key="final_scope_type",
+                    help="Choose 'regular' after Conference Championships / Army-Navy, or 'postseason' after the National Championship.",
+                )
+            with col3:
+                include_week = st.checkbox(
+                    "Specify final regular week",
+                    value=False,
+                    key="final_has_week",
+                    disabled=u_comp_stype == "postseason",
+                )
+                if include_week and u_comp_stype == "regular":
+                    u_comp = int(
+                        st.number_input(
+                            "Final Completed Week",
+                            min_value=1,
+                            max_value=25,
+                            value=15,
+                            key="final_comp_week",
+                        )
+                    )
+        else:
+            col1, col2 = st.columns(2)
+            with col1:
+                u_season = int(
+                    st.number_input(
+                        "Season", min_value=2000, max_value=2100, value=2026, key="sunday_season"
+                    )
+                )
+            with col2:
+                wrap_reg = st.checkbox(
+                    "Also finalize a regular-season week first",
+                    value=False,
+                    key="postseason_wrap_reg",
+                    help="Check this on Selection Sunday if the final regular-season week (e.g. Week 15) hasn't been ingested yet.",
+                )
+                if wrap_reg:
+                    u_comp = int(
+                        st.number_input(
+                            "Final Regular Week",
+                            min_value=1,
+                            max_value=25,
+                            value=15,
+                            key="postseason_reg_week",
+                        )
+                    )
 
         u_offline = st.checkbox(
             "Offline Mode (Use existing downloaded dataset; skip CFBD API calls)",
             value=False,
             key="sunday_offline",
-            help="Enable this to calibrate and forecast using previously saved snapshots without making live CFBD API requests.",
+            help="Enable this to calibrate, finalize rankings, and forecast using previously saved snapshots without making live CFBD API requests.",
         )
 
-        if st.button(
-            "🚀 Run Sunday Model Update & Forecast", disabled=busy, key="btn_sunday_update"
-        ):
+        btn_label = (
+            "🏁 Run Final Season Rankings & Export"
+            if selected_mode == "final"
+            else (
+                "🏟️ Run Postseason Update & Bowl/CFP Forecasts"
+                if selected_mode == "postseason"
+                else "🚀 Run Sunday Model Update & Forecast"
+            )
+        )
+        if st.button(btn_label, disabled=busy, key="btn_sunday_update"):
             events = queue.Queue()
             secret = read_key(root)
 
@@ -369,6 +523,8 @@ def main():
                         api_key=secret if secret else None,
                         emit=lambda m: events.put(("log", m)),
                         offline=u_offline,
+                        mode=selected_mode,
+                        completed_season_type=u_comp_stype,
                     )
                     events.put(("done", res))
                 except Exception as exc:
@@ -388,7 +544,7 @@ def main():
                     if kind == "done":
                         st.session_state.sunday_result = message
                         st.session_state.sunday_messages.append(
-                            ("done", "Sunday update cycle finished successfully!")
+                            ("done", "Update cycle finished successfully!")
                         )
                     else:
                         st.session_state.sunday_messages.append((kind, message))
@@ -401,7 +557,7 @@ def main():
                     if "429" in message or "quota exceeded" in message.lower():
                         st.info(
                             "💡 **CFBD API Monthly Quota Exceeded**: Your CFBD account has hit its monthly request quota. "
-                            "Check **'Offline Mode'** above to run the calibration and forecasts using your existing downloaded dataset."
+                            "Check **'Offline Mode'** above to run calibration, final rankings, and forecasts using your existing downloaded dataset."
                         )
                 elif kind == "done":
                     st.success(message)
@@ -409,14 +565,19 @@ def main():
                     st.write(f"• {message}")
 
             if thread.is_alive():
-                st.caption("Running Sunday update and calibration...")
+                st.caption("Running update and calibration...")
                 time.sleep(1)
                 st.rerun()
 
         if "sunday_result" in st.session_state:
             res = st.session_state.sunday_result
             st.markdown("---")
-            st.subheader(f"📊 Week {res.completed_week} Performance vs Actual Results")
+            eval_heading = (
+                f"📊 Week {res.completed_week} Performance vs Actual Results"
+                if res.completed_week is not None
+                else f"📊 Season {res.season} Evaluation"
+            )
+            st.subheader(eval_heading)
             if res.evaluation and "winner_accuracy" in res.evaluation:
                 ev = res.evaluation
                 c1, c2, c3, c4 = st.columns(4)
@@ -425,7 +586,7 @@ def main():
                 c3.metric("Total MAE", f"{ev.get('total_mae', 0.0):.1f} pts")
                 c4.metric("Brier Score", f"{ev.get('brier_score', 0.0):.3f}")
             else:
-                st.info("No prior forecasts recorded for this week; score evaluation skipped.")
+                st.info("No prior forecasts recorded for evaluation; score comparison skipped.")
 
             st.subheader("⚙️ Model Calibration Updates")
             cal = res.calibration
@@ -434,85 +595,37 @@ def main():
             cc2.metric("Margin Residual Std", f"{cal.get('margin_std', 13.5):.2f}")
             cc3.metric("Season Games Sample", f"{cal.get('sample_size', 0)}")
 
-            st.success(
-                f"Week {res.upcoming_week} forecasts published to {res.forecast_dir.name} and exported to Excel workbook!"
+            if res.forecast_dir is not None:
+                slate_lbl = (
+                    "Postseason"
+                    if res.mode == "postseason" or res.upcoming_season_type == "postseason"
+                    else f"Week {res.upcoming_week}"
+                )
+                st.success(
+                    f"{slate_lbl} forecasts ({res.upcoming_predictions_count} games) published to {res.forecast_dir.name} and exported to Excel workbook!"
+                )
+            elif res.final_rankings_dir is not None:
+                st.success(
+                    f"Final Power Rankings ({res.rankings_count} teams) saved to {res.final_rankings_dir.name} and exported to Excel workbook!"
+                )
+
+            if res.workbook_path and Path(res.workbook_path).is_file():
+                st.download_button(
+                    "📥 Download Master Excel Workbook (cfb_forecast_export.xlsx)",
+                    Path(res.workbook_path).read_bytes(),
+                    file_name=Path(res.workbook_path).name,
+                    key="dl_master_workbook_after_update",
+                )
+
+        st.markdown("---")
+        with st.expander("🔍 Snapshot & Revision Audit (Offline / Advanced)", expanded=False):
+            st.caption(
+                "Inspect local snapshots or manually approve conflicting revisions without making live CFBD API calls."
             )
+            render_review(data_dir, busy)
 
     with results_tab:
         render_results(root, data_dir, busy)
-
-    with update_tab:
-        st.subheader("🔄 Ingestion & Revisions")
-        st.write(
-            "Choose every week to refresh, including weeks with missing results. All captures must succeed before assembly starts."
-        )
-        season = int(
-            st.number_input("Season", min_value=2000, max_value=2100, value=2026, disabled=busy)
-        )
-        weeks = st.multiselect(
-            "Weeks to capture", list(range(0, 21)), default=[6, 7], disabled=busy
-        )
-        st.info(
-            "Each week uses one schedule request plus one box-score request per completed game. Repeated runs repeat requests. Partial successful snapshots remain available if a later step fails."
-        )
-        if st.button("Update & forecast", disabled=busy or not weeks):
-            events = queue.Queue()
-            secret = read_key(root)
-
-            def worker():
-                try:
-                    run = refresh(
-                        data_dir=data_dir,
-                        season=season,
-                        weeks=weeks,
-                        key=secret,
-                        emit=lambda message: events.put(("log", message)),
-                        capture=ingest_cfbd_batch,
-                        discover=discover_snapshots,
-                        assemble=assemble_or_review,
-                        forecast=predict_upcoming,
-                    )
-                    events.put(("done", str(run)))
-                except ReviewRequired as exc:
-                    events.put(("review", exc.plan))
-                except Exception as exc:
-                    message = str(exc).replace(secret, "[REDACTED]") if secret else str(exc)
-                    events.put(("error", message))
-
-            thread = threading.Thread(target=worker, daemon=True)
-            st.session_state.job = (thread, events)
-            st.session_state.messages = []
-            thread.start()
-            st.rerun()
-
-        if "job" in st.session_state:
-            thread, events = st.session_state.job
-            while True:
-                try:
-                    kind, message = events.get_nowait()
-                    if kind == "review":
-                        st.session_state.review_plan = message
-                        st.session_state.messages.append(
-                            ("log", "Capture complete. Review revisions below before assembly.")
-                        )
-                    else:
-                        st.session_state.messages.append((kind, message))
-                except queue.Empty:
-                    break
-            for kind, message in st.session_state.messages:
-                if kind == "error":
-                    st.error(message)
-                elif kind == "done":
-                    st.success(f"Forecast published: {message}")
-                else:
-                    st.write(message)
-            if thread.is_alive():
-                st.caption(
-                    "Working. Keep this server running; closing the app process interrupts the job."
-                )
-                time.sleep(1)
-                st.rerun()
-        render_review(data_dir, busy)
 
     with settings_tab:
         st.subheader("⚙️ Settings & API Configuration")
@@ -540,6 +653,32 @@ def main():
                 st.error(
                     "Key test failed. Check the saved key, connection, and CFBD account quota."
                 )
+
+        st.markdown("---")
+        st.subheader("🕒 Default Kickoff Timezone")
+        st.caption("Configure the default kickoff timezone loaded on dashboard startup.")
+        current_persisted_tz = read_timezone(root)
+        current_idx = (
+            list(TIMEZONE_MAP.keys()).index(current_persisted_tz)
+            if current_persisted_tz in TIMEZONE_MAP
+            else 0
+        )
+        with st.form("tz_preferences"):
+            saved_tz = st.selectbox(
+                "Default Timezone",
+                options=list(TIMEZONE_MAP.keys()),
+                index=current_idx,
+            )
+            save_tz_btn = st.form_submit_button("Save default timezone", disabled=busy)
+        if save_tz_btn:
+            try:
+                save_timezone(root, saved_tz)
+                st.session_state.selected_tz = saved_tz
+                st.session_state.sidebar_tz = saved_tz
+                st.session_state.forecast_tz = saved_tz
+                st.success(f"Default timezone saved as {saved_tz}.")
+            except Exception as exc:
+                st.error(f"Could not save timezone preference: {exc}")
 
 
 if __name__ == "__main__":
